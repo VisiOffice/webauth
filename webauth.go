@@ -1,0 +1,655 @@
+// Package webauth is the suite's same-origin browser sign-in for a hosted
+// app backend: an OpenID Connect relying party for one client of the
+// suite's issuer (VisiGrid), and the opaque app session that follows it.
+//
+// It is app-neutral. It knows an identity as (issuer, subject) and keeps
+// tokens, secrets, PKCE verifiers, nonces and return paths on the server.
+// What an identity may open (rooms, documents, invitations) is the app's
+// business, through Hooks.
+//
+// The profile it expects of the issuer: discovery at
+// /.well-known/openid-configuration; the authorization code flow with
+// client_secret_basic at the token endpoint, S256 PKCE, a nonce and a
+// one-time state; the callback carries iss (RFC 9207), which must equal
+// the issuer exactly; the ID token is signed with a published key and
+// carries sub, iat and an email with email_verified set to the JSON
+// boolean true. screen_hint=signup asks the issuer for its sign-up page.
+// Discovery and the key set are fetched and verified with
+// github.com/coreos/go-oidc.
+package webauth
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/oauth2"
+)
+
+// Paths the package serves. The callback is registered with the issuer
+// as PublicOrigin + CallbackPath, exactly.
+const (
+	LoginPath    = "/auth/login"
+	SignupPath   = "/auth/signup"
+	CallbackPath = "/auth/callback"
+	SessionPath  = "/api/auth/session"
+	LogoutPath   = "/api/auth/logout"
+)
+
+// Where the browser goes by default when a sign-in fails. The reason is
+// logged, not shown. Config.FailedPath changes it.
+const FailedPath = "/?signin=failed"
+
+// Config is one client of one issuer.
+type Config struct {
+	// Issuer is compared exactly: discovery, the callback's iss and the
+	// ID token's iss must all be this string.
+	Issuer       string
+	ClientID     string
+	ClientSecret string
+	// PublicOrigin is the app's own origin, scheme://host[:port], as the
+	// browser sees it. The callback is PublicOrigin + CallbackPath, and
+	// unsafe requests must carry it as their Origin.
+	PublicOrigin string
+	// Production selects __Host- cookies with Secure, and requires https
+	// for the origin and the issuer. Without it the origin must be an http
+	// loopback address.
+	Production bool
+
+	SessionTTL     time.Duration // default 12 hours
+	TransactionTTL time.Duration // default 10 minutes
+	// HTTPClient reaches the issuer (discovery, keys, token). Default
+	// http.DefaultClient with a 10 second timeout.
+	HTTPClient *http.Client
+	// Now is the clock, for tests. Default time.Now.
+	Now func() time.Time
+
+	// CookiePrefix names the two cookies: <prefix>_session and
+	// <prefix>_signin, with __Host- in front in production. Default "visi".
+	// Browsers do not separate cookies by port, so apps that share a host
+	// in development (localhost:8090 and :8091) need different prefixes.
+	CookiePrefix string
+	// FailedPath is where the browser goes when a sign-in fails, an
+	// app-relative path. Default FailedPath.
+	FailedPath string
+	// Logf receives why a sign-in failed. Default log.Printf.
+	Logf func(format string, args ...any)
+}
+
+// Identity is who signed in. Apps key on (Issuer, Subject) and must not
+// link accounts by Email.
+type Identity struct {
+	Issuer  string
+	Subject string
+	Email   string
+	Name    string
+}
+
+// Session is an app session: opaque to the browser, held here.
+type Session struct {
+	// ID is the server's handle for the session: a hash of the cookie
+	// value, never the value itself.
+	ID       string
+	Identity Identity
+	Created  time.Time
+	Expires  time.Time
+}
+
+// Hooks are the app's part of sign-in.
+type Hooks struct {
+	// AfterSignIn runs once a callback has produced a session. intent is
+	// what BeginLogin was given, kept server-side; returnPath is the safe
+	// app-relative path the sign-in started from. It returns where the
+	// browser goes next (app-relative).
+	AfterSignIn func(s *Session, intent, returnPath string) string
+	// SessionEnded runs after a session is gone (logout, replaced). Use it
+	// to close anything opened under it. Expiry is noticed by Valid.
+	SessionEnded func(s *Session)
+}
+
+type transaction struct {
+	browser    [32]byte // hash of the browser-binding cookie
+	verifier   string
+	nonce      string
+	returnPath string
+	intent     string
+	expires    time.Time
+}
+
+// Auth is the relying party and the session store. Sessions and pending
+// sign-ins are held in memory: a restart signs everyone out.
+type Auth struct {
+	cfg      Config
+	hooks    Hooks
+	oauth    oauth2.Config
+	verifier *oidc.IDTokenVerifier
+	ctx      context.Context
+
+	mu       sync.Mutex
+	pending  map[string]*transaction // by state
+	sessions map[string]*Session     // by ID
+}
+
+// Limits on what an unauthenticated browser can make the server hold.
+const (
+	maxPendingPerBrowser = 16
+	maxPending           = 10000
+)
+
+// New fetches the issuer's discovery document and checks the
+// configuration. It refuses a production configuration that is not
+// https end to end, and a development one that is not loopback.
+func New(ctx context.Context, cfg Config, hooks Hooks) (*Auth, error) {
+	if cfg.Issuer == "" || cfg.ClientID == "" || cfg.ClientSecret == "" || cfg.PublicOrigin == "" {
+		return nil, errors.New("webauth: issuer, client id, client secret and public origin are required")
+	}
+	origin, err := url.Parse(cfg.PublicOrigin)
+	if err != nil || origin.Host == "" || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" || origin.User != nil {
+		return nil, fmt.Errorf("webauth: public origin %q is not scheme://host[:port]", cfg.PublicOrigin)
+	}
+	if cfg.Production {
+		if origin.Scheme != "https" || !strings.HasPrefix(cfg.Issuer, "https://") {
+			return nil, errors.New("webauth: production needs an https origin and an https issuer")
+		}
+	} else if origin.Scheme != "http" || !loopbackHost(origin.Hostname()) {
+		return nil, fmt.Errorf("webauth: outside production the origin must be http on a loopback address, not %q", cfg.PublicOrigin)
+	}
+	if cfg.SessionTTL == 0 {
+		cfg.SessionTTL = 12 * time.Hour
+	}
+	if cfg.TransactionTTL == 0 {
+		cfg.TransactionTTL = 10 * time.Minute
+	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Second}
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.CookiePrefix == "" {
+		cfg.CookiePrefix = "visi"
+	} else if !cookieToken(cfg.CookiePrefix) {
+		return nil, fmt.Errorf("webauth: cookie prefix %q may only hold letters, digits, '-' and '_'", cfg.CookiePrefix)
+	}
+	if cfg.FailedPath == "" {
+		cfg.FailedPath = FailedPath
+	} else if SafeReturn(cfg.FailedPath) != cfg.FailedPath {
+		return nil, fmt.Errorf("webauth: failed path %q is not an app-relative path", cfg.FailedPath)
+	}
+	if cfg.Logf == nil {
+		cfg.Logf = log.Printf
+	}
+	ctx = oidc.ClientContext(ctx, cfg.HTTPClient)
+	// NewProvider refuses a discovery document whose issuer is not
+	// exactly cfg.Issuer.
+	provider, err := oidc.NewProvider(ctx, cfg.Issuer)
+	if err != nil {
+		return nil, fmt.Errorf("webauth: discovery: %w", err)
+	}
+	var meta struct {
+		Methods []string `json:"code_challenge_methods_supported"`
+		Auth    []string `json:"token_endpoint_auth_methods_supported"`
+	}
+	if err := provider.Claims(&meta); err != nil {
+		return nil, fmt.Errorf("webauth: discovery: %w", err)
+	}
+	if !contains(meta.Methods, "S256") {
+		return nil, errors.New("webauth: the issuer does not offer S256 PKCE")
+	}
+	if len(meta.Auth) > 0 && !contains(meta.Auth, "client_secret_basic") {
+		return nil, errors.New("webauth: the issuer does not offer client_secret_basic")
+	}
+	endpoint := provider.Endpoint()
+	endpoint.AuthStyle = oauth2.AuthStyleInHeader // client_secret_basic, never the body
+	a := &Auth{
+		cfg:   cfg,
+		hooks: hooks,
+		oauth: oauth2.Config{
+			ClientID:     cfg.ClientID,
+			ClientSecret: cfg.ClientSecret,
+			Endpoint:     endpoint,
+			RedirectURL:  cfg.PublicOrigin + CallbackPath,
+			Scopes:       []string{oidc.ScopeOpenID, "email", "profile"},
+		},
+		verifier: provider.VerifierContext(ctx, &oidc.Config{ClientID: cfg.ClientID, Now: cfg.Now}),
+		ctx:      ctx,
+		pending:  make(map[string]*transaction),
+		sessions: make(map[string]*Session),
+	}
+	return a, nil
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func cookieToken(s string) bool {
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return len(s) <= 64
+}
+
+func loopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// Callback is the redirect URI to register with the issuer.
+func (a *Auth) Callback() string { return a.cfg.PublicOrigin + CallbackPath }
+
+func (a *Auth) cookie(suffix string) string {
+	if a.cfg.Production {
+		return "__Host-" + a.cfg.CookiePrefix + suffix
+	}
+	return a.cfg.CookiePrefix + suffix
+}
+
+func (a *Auth) sessionCookie() string { return a.cookie("_session") }
+
+func (a *Auth) browserCookie() string { return a.cookie("_signin") }
+
+// setCookie writes a host-only cookie: no Domain, Path /, HttpOnly,
+// SameSite=Lax (the issuer's redirect back is a top-level GET), and
+// Secure in production.
+func (a *Auth) setCookie(w http.ResponseWriter, name, value string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   a.cfg.Production,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func random(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func digest(s string) [32]byte { return sha256.Sum256([]byte(s)) }
+
+func sessionID(token string) string {
+	d := digest("session:" + token)
+	return base64.RawURLEncoding.EncodeToString(d[:])
+}
+
+// NoStore marks a response as never to be cached or stored.
+func NoStore(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+}
+
+// SafeReturn is path if it is an app-relative path, and "/" otherwise:
+// no scheme, no host, no protocol-relative or backslash tricks, no
+// control characters, not too long.
+func SafeReturn(path string) string {
+	if path == "" || len(path) > 1024 || path[0] != '/' {
+		return "/"
+	}
+	if strings.HasPrefix(path, "//") || strings.HasPrefix(path, "/\\") || strings.ContainsRune(path, '\\') {
+		return "/"
+	}
+	for _, c := range path {
+		if c < 0x20 || c == 0x7f {
+			return "/"
+		}
+	}
+	u, err := url.Parse(path)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil || u.Opaque != "" {
+		return "/"
+	}
+	return path
+}
+
+// SameOrigin reports whether an unsafe request comes from the app's own
+// pages: its Origin header is exactly the public origin. A request with
+// no Origin is refused; browsers send one on every fetch POST.
+func (a *Auth) SameOrigin(r *http.Request) bool {
+	o := r.Header.Get("Origin")
+	if o == "" || o != a.cfg.PublicOrigin {
+		return false
+	}
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" {
+		return false
+	}
+	return true
+}
+
+// Login starts a sign-in (GET /auth/login and /auth/signup).
+func (a *Auth) Login(w http.ResponseWriter, r *http.Request) {
+	NoStore(w)
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	a.BeginLogin(w, r, r.URL.Query().Get("return"), "", r.URL.Path == SignupPath)
+}
+
+// BeginLogin sends the browser to the issuer. returnPath is made safe
+// and, with intent, kept on the server under a new one-time state. The
+// browser is bound to the transaction by a cookie, so the callback must
+// arrive in the same browser; one browser may have several sign-ins in
+// flight, one per tab.
+func (a *Auth) BeginLogin(w http.ResponseWriter, r *http.Request, returnPath, intent string, signup bool) {
+	NoStore(w)
+	browser := ""
+	if c, err := r.Cookie(a.browserCookie()); err == nil && len(c.Value) == 43 {
+		browser = c.Value
+	} else {
+		browser = random(32)
+	}
+	now := a.cfg.Now()
+	t := &transaction{
+		browser:    digest(browser),
+		verifier:   oauth2.GenerateVerifier(),
+		nonce:      random(32),
+		returnPath: SafeReturn(returnPath),
+		intent:     intent,
+		expires:    now.Add(a.cfg.TransactionTTL),
+	}
+	state := random(32)
+	a.mu.Lock()
+	a.sweepLocked(now)
+	mine := 0
+	for _, p := range a.pending {
+		if p.browser == t.browser {
+			mine++
+		}
+	}
+	if mine >= maxPendingPerBrowser || len(a.pending) >= maxPending {
+		a.mu.Unlock()
+		http.Error(w, "too many sign-ins in progress", http.StatusTooManyRequests)
+		return
+	}
+	a.pending[state] = t
+	a.mu.Unlock()
+
+	a.setCookie(w, a.browserCookie(), browser, int(a.cfg.TransactionTTL/time.Second))
+	opts := []oauth2.AuthCodeOption{oidc.Nonce(t.nonce), oauth2.S256ChallengeOption(t.verifier)}
+	if signup {
+		opts = append(opts, oauth2.SetAuthURLParam("screen_hint", "signup"))
+	}
+	http.Redirect(w, r, a.oauth.AuthCodeURL(state, opts...), http.StatusSeeOther)
+}
+
+func (a *Auth) sweepLocked(now time.Time) {
+	for k, t := range a.pending {
+		if !now.Before(t.expires) {
+			delete(a.pending, k)
+		}
+	}
+	for k, s := range a.sessions {
+		if !now.Before(s.Expires) {
+			delete(a.sessions, k)
+		}
+	}
+}
+
+// failure is why a callback did not sign anyone in. It is logged; the
+// browser only learns that it failed.
+type failure string
+
+func (a *Auth) fail(w http.ResponseWriter, r *http.Request, why failure) {
+	a.cfg.Logf("webauth: sign-in failed: %s", why)
+	http.Redirect(w, r, a.cfg.FailedPath, http.StatusSeeOther)
+}
+
+// HandleCallback is GET /auth/callback.
+func (a *Auth) HandleCallback(w http.ResponseWriter, r *http.Request) {
+	NoStore(w)
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	q := r.URL.Query()
+	state := q.Get("state")
+	if state == "" {
+		a.fail(w, r, "no state")
+		return
+	}
+	// One-time: the transaction is gone whatever happens next.
+	now := a.cfg.Now()
+	a.mu.Lock()
+	t := a.pending[state]
+	delete(a.pending, state)
+	a.mu.Unlock()
+	if t == nil {
+		a.fail(w, r, "unknown or used state")
+		return
+	}
+	if !now.Before(t.expires) {
+		a.fail(w, r, "the sign-in took too long")
+		return
+	}
+	c, err := r.Cookie(a.browserCookie())
+	if err != nil {
+		a.fail(w, r, "no browser binding")
+		return
+	}
+	if b := digest(c.Value); subtle.ConstantTimeCompare(b[:], t.browser[:]) != 1 {
+		a.fail(w, r, "the state belongs to another browser")
+		return
+	}
+	if !q.Has("iss") || q.Get("iss") != a.cfg.Issuer {
+		a.fail(w, r, "the callback's iss is missing or is not the issuer")
+		return
+	}
+	if e := q.Get("error"); e != "" {
+		a.fail(w, r, failure("the issuer answered "+sanitize(e)))
+		return
+	}
+	code := q.Get("code")
+	if code == "" {
+		a.fail(w, r, "no code")
+		return
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
+	defer cancel()
+	token, err := a.oauth.Exchange(ctx, code, oauth2.VerifierOption(t.verifier))
+	if err != nil {
+		a.fail(w, r, failure("the code exchange failed: "+sanitize(err.Error())))
+		return
+	}
+	raw, ok := token.Extra("id_token").(string)
+	if !ok || raw == "" {
+		a.fail(w, r, "no ID token")
+		return
+	}
+	// Signature against the issuer's published keys, iss, aud and exp.
+	idt, err := a.verifier.Verify(ctx, raw)
+	if err != nil {
+		a.fail(w, r, failure("the ID token did not verify: "+sanitize(err.Error())))
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(idt.Nonce), []byte(t.nonce)) != 1 {
+		a.fail(w, r, "the ID token's nonce is not this sign-in's")
+		return
+	}
+	if idt.IssuedAt.IsZero() || idt.IssuedAt.After(now.Add(time.Minute)) {
+		a.fail(w, r, "the ID token's iat is missing or in the future")
+		return
+	}
+	var claims struct {
+		Subject       string          `json:"sub"`
+		Email         string          `json:"email"`
+		EmailVerified json.RawMessage `json:"email_verified"`
+		Name          string          `json:"name"`
+	}
+	if err := idt.Claims(&claims); err != nil {
+		a.fail(w, r, "the ID token's claims are unreadable")
+		return
+	}
+	if claims.Subject == "" || claims.Email == "" {
+		a.fail(w, r, "the ID token has no sub or no email")
+		return
+	}
+	// email_verified must be the JSON boolean true: not "true", not absent.
+	if string(claims.EmailVerified) != "true" {
+		a.fail(w, r, "the email is not verified")
+		return
+	}
+	s := a.startSession(w, r, Identity{Issuer: idt.Issuer, Subject: claims.Subject, Email: claims.Email, Name: claims.Name})
+	next := t.returnPath
+	if a.hooks.AfterSignIn != nil {
+		next = SafeReturn(a.hooks.AfterSignIn(s, t.intent, t.returnPath))
+	}
+	http.Redirect(w, r, next, http.StatusSeeOther)
+}
+
+func sanitize(s string) string {
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return '?'
+		}
+		return r
+	}, s)
+}
+
+// startSession issues a fresh session and drops any the browser had, so a
+// session ID chosen before sign-in never becomes a signed-in one.
+func (a *Auth) startSession(w http.ResponseWriter, r *http.Request, id Identity) *Session {
+	token := random(32)
+	now := a.cfg.Now()
+	s := &Session{ID: sessionID(token), Identity: id, Created: now, Expires: now.Add(a.cfg.SessionTTL)}
+	var old *Session
+	a.mu.Lock()
+	if c, err := r.Cookie(a.sessionCookie()); err == nil {
+		old = a.sessions[sessionID(c.Value)]
+		delete(a.sessions, sessionID(c.Value))
+	}
+	a.sessions[s.ID] = s
+	a.mu.Unlock()
+	if old != nil && a.hooks.SessionEnded != nil {
+		a.hooks.SessionEnded(old)
+	}
+	a.setCookie(w, a.sessionCookie(), token, int(a.cfg.SessionTTL/time.Second))
+	return s
+}
+
+// Current is the request's live session.
+func (a *Auth) Current(r *http.Request) (*Session, bool) {
+	c, err := r.Cookie(a.sessionCookie())
+	if err != nil || c.Value == "" {
+		return nil, false
+	}
+	id := sessionID(c.Value)
+	now := a.cfg.Now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s := a.sessions[id]
+	if s == nil {
+		return nil, false
+	}
+	if !now.Before(s.Expires) {
+		delete(a.sessions, id)
+		return nil, false
+	}
+	return s, true
+}
+
+// Valid reports whether a session is still live: not logged out, not
+// replaced, not expired. Long-lived responses check it before each write.
+func (a *Auth) Valid(id string) bool {
+	now := a.cfg.Now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s := a.sessions[id]
+	return s != nil && now.Before(s.Expires)
+}
+
+// HandleSession is GET /api/auth/session.
+func (a *Auth) HandleSession(w http.ResponseWriter, r *http.Request) {
+	NoStore(w)
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s, ok := a.Current(r)
+	if !ok {
+		WriteJSON(w, http.StatusOK, map[string]any{"signedIn": false, "login": LoginPath, "signup": SignupPath})
+		return
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{
+		"signedIn":  true,
+		"user":      map[string]string{"name": s.Identity.Name, "email": s.Identity.Email},
+		"expiresAt": s.Expires.UTC().Format(time.RFC3339),
+	})
+}
+
+// HandleLogout is POST /api/auth/logout.
+func (a *Auth) HandleLogout(w http.ResponseWriter, r *http.Request) {
+	NoStore(w)
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !a.SameOrigin(r) {
+		WriteJSON(w, http.StatusForbidden, map[string]string{"error": "Forbidden_Origin"})
+		return
+	}
+	var s *Session
+	if c, err := r.Cookie(a.sessionCookie()); err == nil {
+		a.mu.Lock()
+		s = a.sessions[sessionID(c.Value)]
+		delete(a.sessions, sessionID(c.Value))
+		a.mu.Unlock()
+	}
+	a.setCookie(w, a.sessionCookie(), "", -1)
+	if s != nil && a.hooks.SessionEnded != nil {
+		a.hooks.SessionEnded(s)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// Routes adds the five auth routes to mux.
+func (a *Auth) Routes(mux *http.ServeMux) {
+	mux.HandleFunc(LoginPath, a.Login)
+	mux.HandleFunc(SignupPath, a.Login)
+	mux.HandleFunc(CallbackPath, a.HandleCallback)
+	mux.HandleFunc(SessionPath, a.HandleSession)
+	mux.HandleFunc(LogoutPath, a.HandleLogout)
+}
+
+// WriteJSON writes v with a status, uncached.
+func WriteJSON(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	NoStore(w)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	w.Write(body)
+}
