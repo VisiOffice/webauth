@@ -147,6 +147,7 @@ type validEntry struct {
 type Auth struct {
 	cfg      Config
 	hooks    Hooks
+	headless *HeadlessConfig
 	oauth    oauth2.Config
 	verifier *oidc.IDTokenVerifier
 	ctx      context.Context
@@ -447,8 +448,17 @@ func (a *Auth) SameOrigin(r *http.Request) bool {
 	return true
 }
 
-// Login starts a sign-in (GET /auth/login and /auth/signup).
+// Login starts a sign-in (GET /auth/login and /auth/signup in redirect mode;
+// GET and POST /auth/login in headless mode).
 func (a *Auth) Login(w http.ResponseWriter, r *http.Request) {
+	if a.headless != nil {
+		if r.URL.Path == SignupPath {
+			a.HandleSignup(w, r)
+			return
+		}
+		a.handleHeadlessLogin(w, r)
+		return
+	}
 	NoStore(w)
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -533,8 +543,22 @@ func (a *Auth) fail(w http.ResponseWriter, r *http.Request, why failure) {
 	http.Redirect(w, r, a.cfg.FailedPath, http.StatusSeeOther)
 }
 
-// HandleCallback is GET /auth/callback.
+// HandleCallback is GET /auth/callback. In headless mode it redirects to
+// /auth/login.
 func (a *Auth) HandleCallback(w http.ResponseWriter, r *http.Request) {
+	if a.headless != nil {
+		if r.Method == http.MethodPost && !a.SameOrigin(r) {
+			http.Error(w, "Same-origin POST required", http.StatusForbidden)
+			return
+		}
+		NoStore(w)
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		http.Redirect(w, r, LoginPath, http.StatusSeeOther)
+		return
+	}
 	NoStore(w)
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -800,10 +824,21 @@ func (a *Auth) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// Routes adds the five auth routes to mux.
+// Routes adds the auth routes to mux (five in redirect mode, plus the
+// headless account routes when created with NewHeadless).
 func (a *Auth) Routes(mux *http.ServeMux) {
 	mux.HandleFunc(LoginPath, a.Login)
-	mux.HandleFunc(SignupPath, a.Login)
+	if a.headless != nil {
+		mux.HandleFunc(SignupPath, a.HandleSignup)
+		mux.HandleFunc(MFAPath, a.HandleMFA)
+		mux.HandleFunc(ResendPath, a.HandleResend)
+		mux.HandleFunc(ForgotPath, a.HandleForgot)
+		mux.HandleFunc(ResetPath, a.HandleReset)
+		mux.HandleFunc(VerifyPath, a.HandleVerify)
+		mux.HandleFunc(StylesheetPath, a.HandleStylesheet)
+	} else {
+		mux.HandleFunc(SignupPath, a.Login)
+	}
 	mux.HandleFunc(CallbackPath, a.HandleCallback)
 	mux.HandleFunc(SessionPath, a.HandleSession)
 	mux.HandleFunc(LogoutPath, a.HandleLogout)
