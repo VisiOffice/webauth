@@ -809,8 +809,11 @@ func (a *Auth) HandleReset(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandleVerify serves GET /auth/verify?token= in headless mode. It forwards
-// UUID-shaped tokens to Grid's /api/auth/verify/{token} and redirects to
-// /auth/login?confirmed=1 unless Grid is unreachable or returns 5xx.
+// UUID-shaped tokens to Grid's /api/auth/verify/{token}:
+//   - 2xx redirects to /auth/login?confirmed=1.
+//   - malformed tokens (without calling Grid) or Grid 4xx render a 400 page
+//     with the sign-in form.
+//   - 5xx or network failures render a 503 page.
 func (a *Auth) HandleVerify(w http.ResponseWriter, r *http.Request) {
 	if a.headless == nil {
 		http.NotFound(w, r)
@@ -825,34 +828,49 @@ func (a *Auth) HandleVerify(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if token := r.URL.Query().Get("token"); gridToken(token) {
-		ctx, cancel := context.WithTimeout(r.Context(), gridTimeout)
-		defer cancel()
-		endpoint := a.headless.AccountAPI + "/api/auth/verify/" + token
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-		status := 0
-		if err == nil {
-			var res *http.Response
-			if res, err = a.cfg.HTTPClient.Do(req); err == nil {
-				status = res.StatusCode
-				_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxGridReplyBytes))
-				_ = res.Body.Close()
-				if status >= 500 {
-					err = http.ErrHandlerTimeout
-				}
-			}
-		}
-		if err != nil {
-			a.cfg.Logf("webauth: grid verify: status=%d", status)
-			a.accountScreen(w, http.StatusServiceUnavailable, accountView{
-				Title:   "We couldn't confirm your email",
-				Message: a.headless.Product + " couldn't reach the sign-in service. Open the link from your email again in a minute.",
-				Return:  "/",
-			})
-			return
+	ret := returnParam(r.URL.Query())
+	badLink := func() {
+		a.accountScreen(w, http.StatusBadRequest, accountView{
+			Title:   "That link doesn't work",
+			Message: "It may have expired or been used already. Sign in; if your email still needs confirming, you'll be offered a new link.",
+			Return:  ret,
+			Form:    a.loginForm(ret, ""),
+		})
+	}
+	token := r.URL.Query().Get("token")
+	if !gridToken(token) {
+		badLink()
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), gridTimeout)
+	defer cancel()
+	endpoint := a.headless.AccountAPI + "/api/auth/verify/" + token
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	status := 0
+	if err == nil {
+		var res *http.Response
+		if res, err = a.cfg.HTTPClient.Do(req); err == nil {
+			status = res.StatusCode
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxGridReplyBytes))
+			_ = res.Body.Close()
 		}
 	}
-	http.Redirect(w, r, LoginPath+"?confirmed=1", http.StatusSeeOther)
+	switch {
+	case err != nil || status >= 500:
+		a.cfg.Logf("webauth: grid verify: status=%d", status)
+		a.accountScreen(w, http.StatusServiceUnavailable, accountView{
+			Title:   "We couldn't confirm your email",
+			Message: a.headless.Product + " couldn't reach the sign-in service. Open the link from your email again in a minute.",
+			Return:  ret,
+		})
+	case status >= 200 && status < 300:
+		http.Redirect(w, r, LoginPath+"?confirmed=1", http.StatusSeeOther)
+	default:
+		if status >= 400 {
+			a.cfg.Logf("webauth: grid verify: status=%d", status)
+		}
+		badLink()
+	}
 }
 
 // HandleStylesheet serves GET /auth/account.css, the package's neutral account

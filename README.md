@@ -109,7 +109,7 @@ auth.Routes(mux)
 - `GET`/`POST /auth/resend` (`HandleResend`)
 - `GET`/`POST /auth/forgot` (`HandleForgot`)
 - `GET`/`POST /auth/reset` (`HandleReset`)
-- `GET /auth/verify` (`HandleVerify`) — confirms with Grid and redirects to `/auth/login?confirmed=1`
+- `GET /auth/verify` (`HandleVerify`) — confirms with Grid and redirects to `/auth/login?confirmed=1` on success, or renders a 400 page with the sign-in form for malformed or rejected tokens
 - `GET /auth/callback` (`HandleCallback`) — redirects to `/auth/login`
 - `GET /auth/account.css` (`HandleStylesheet`) — cacheable neutral stylesheet
 - `GET /api/auth/session` (`HandleSession`) and `POST /api/auth/logout` (`HandleLogout`) — unchanged

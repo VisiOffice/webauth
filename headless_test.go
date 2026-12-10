@@ -607,20 +607,32 @@ func TestHeadlessForgotResetAndVerify(t *testing.T) {
 	confirmed := b.get("/auth/login?confirmed=1")
 	assertHeadlessPage(t, confirmed, http.StatusOK, "Your email is confirmed.")
 
-	// Verify GET: malformed token does not call Grid and still redirects.
+	// Verify GET: malformed token does not call Grid and renders 400 invalid-link page with sign-in form.
 	hh.issuer.ResetAppCalls()
 	vBad := b.get("/auth/verify?token=../../etc/passwd")
-	if vBad.status != http.StatusSeeOther || vBad.location != "/auth/login?confirmed=1" {
-		t.Fatalf("GET /auth/verify bad token = %d %q", vBad.status, vBad.location)
-	}
+	assertHeadlessPage(t, vBad, http.StatusBadRequest,
+		"That link doesn&#39;t work",
+		"It may have expired or been used already. Sign in; if your email still needs confirming, you&#39;ll be offered a new link.",
+		`action="/auth/login"`,
+		`autocomplete="username"`,
+		`autocomplete="current-password"`,
+	)
 	if calls := hh.issuer.AppCalls(); len(calls) != 0 {
 		t.Fatalf("malformed verify token called Grid: %+v", calls)
 	}
 
-	// Verify GET: unknown UUID token (Grid 401) still redirects.
+	// Verify GET: unknown/expired/already-used UUID token (Grid 401) renders 400 invalid-link page with sign-in form.
+	hh.issuer.ResetAppCalls()
 	vUnknown := b.get("/auth/verify?token=" + verifyTok) // already spent
-	if vUnknown.status != http.StatusSeeOther || vUnknown.location != "/auth/login?confirmed=1" {
-		t.Fatalf("GET /auth/verify unknown = %d %q", vUnknown.status, vUnknown.location)
+	assertHeadlessPage(t, vUnknown, http.StatusBadRequest,
+		"That link doesn&#39;t work",
+		"It may have expired or been used already. Sign in; if your email still needs confirming, you&#39;ll be offered a new link.",
+		`action="/auth/login"`,
+		`autocomplete="username"`,
+		`autocomplete="current-password"`,
+	)
+	if calls := hh.issuer.AppCalls(); len(calls) != 1 || calls[0].Route != "verify" {
+		t.Fatalf("unknown verify token calls = %+v, want 1 verify call", calls)
 	}
 
 	// Verify GET: Grid 5xx returns 503.
@@ -999,7 +1011,14 @@ func TestHeadlessPagesCSPAndNoSecretLeakage(t *testing.T) {
 	expReset := bOn.postForm(webauth.ResetPath, url.Values{"token": {secretReset}, "password": {secretPass}})
 	pages = append(pages, expReset.body)
 
-	// Verify with Grid 500 and then Grid unreachable (causes Grid verify log).
+	// Verify with unknown token (Grid 401 -> 400 page), Grid 500, and Grid unreachable (causes Grid verify logs).
+	v401 := bOn.get("/auth/verify?token=" + secretVerify)
+	assertHeadlessPage(t, v401, http.StatusBadRequest,
+		"That link doesn&#39;t work",
+		`action="/auth/login"`,
+		`data-sitekey="`+siteKey+`"`,
+	)
+	pages = append(pages, v401.body)
 	hhOn.issuer.SetFault(fixture.ServerError)
 	v500 := bOn.get("/auth/verify?token=" + secretVerify)
 	pages = append(pages, v500.body)
