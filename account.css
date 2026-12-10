@@ -1,0 +1,125 @@
+:root {
+  color: #1a1f24;
+  background: #f7f8fa;
+  font: 100%/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --accent: #1f2937;
+  --accent-hover: #374151;
+  --line: #cbd5e1;
+  --muted: #4b5563;
+  --focus: #2563eb;
+}
+body {
+  margin: 0;
+  min-height: 100vh;
+}
+header,
+main {
+  width: min(560px, 90%);
+  margin: auto;
+}
+header {
+  border-bottom: 1px solid var(--line);
+  padding: 1.3rem 0;
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  color: inherit;
+  text-decoration: none;
+  letter-spacing: -0.03em;
+  font-size: 1.35rem;
+  font-weight: 700;
+}
+main {
+  padding: clamp(2.5rem, 10vh, 6rem) 0 3rem;
+}
+h1 {
+  margin: 0 0 1rem;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+  font-size: clamp(2rem, 6vw, 2.8rem);
+}
+p {
+  margin: 0 0 1.5rem;
+  font-size: 1.05rem;
+  max-width: 34em;
+}
+a:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 3px;
+}
+.note {
+  font-size: 0.95rem;
+  color: var(--muted);
+}
+.note a {
+  color: var(--accent);
+  font-weight: 600;
+}
+form.account {
+  display: grid;
+  gap: 1.1rem;
+  max-width: 26rem;
+  margin: 2rem 0 1.5rem;
+}
+form.account label {
+  display: grid;
+  gap: 0.4rem;
+  font-weight: 600;
+  font-size: 0.95rem;
+}
+form.account input {
+  font: inherit;
+  font-weight: 400;
+  min-height: 3rem;
+  padding: 0 0.9rem;
+  border: 2px solid var(--line);
+  border-radius: 0.35rem;
+  background: #fff;
+  color: inherit;
+  box-sizing: border-box;
+  width: 100%;
+}
+form.account input:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 1px;
+  border-color: var(--accent);
+}
+.cta {
+  background: var(--accent);
+  color: #fff;
+  border: 2px solid var(--accent);
+}
+.cta:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+form.account button {
+  font: inherit;
+  font-weight: 600;
+  min-height: 3rem;
+  border-radius: 0.35rem;
+  cursor: pointer;
+  width: 100%;
+}
+form.account button:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 3px;
+}
+.cf-turnstile {
+  min-height: 65px;
+}
+.error {
+  color: #991b1b;
+  background: #fef2f2;
+  border-left: 4px solid #dc2626;
+  padding: 0.7rem 0.9rem;
+  border-radius: 0.25rem;
+  font-size: 1rem;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .cta {
+    transition: background-color 0.15s, border-color 0.15s;
+  }
+}
