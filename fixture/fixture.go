@@ -36,6 +36,23 @@ type User struct {
 	Email         string
 	Name          string
 	EmailVerified bool
+	// Password enables headless sign-in (/api/apps/auth/login) for this user.
+	Password string
+	// MFACode is a fixed two-step code; when non-empty, headless login
+	// responds with 202 and requires this code on /api/apps/auth/mfa.
+	MFACode string
+}
+
+// DefaultUsers returns a starter set of fixture accounts for tests and
+// development: verified users with passwords, a two-step user with a fixed
+// code, and a user whose email is unverified.
+func DefaultUsers() map[string]User {
+	return map[string]User{
+		"alice": {Subject: "sub-alice-7f3a", Email: "alice@example.test", Name: "Alice Example", EmailVerified: true, Password: "alice-password"},
+		"bob":   {Subject: "sub-bob-2c91", Email: "bob@example.test", Name: "Bob Example", EmailVerified: true, Password: "bob-password"},
+		"mfa":   {Subject: "sub-mfa-9a4e", Email: "mfa@example.test", Name: "MFA Example", EmailVerified: true, Password: "mfa-password", MFACode: "123456"},
+		"carol": {Subject: "sub-carol-5d04", Email: "carol@example.test", Name: "Carol Unverified", EmailVerified: false, Password: "carol-password"},
+	}
 }
 
 // Fault is one way the issuer can misbehave.
@@ -59,6 +76,10 @@ const (
 	BadSignature     Fault = "bad-signature" // signed by a key that is not published
 	UnknownKid       Fault = "unknown-kid"
 	NoIDToken        Fault = "no-id-token"
+	CaptchaRequired  Fault = "captcha-required" // 422 captcha_required on headless routes
+	RateLimited      Fault = "rate-limited"     // 429 too_many_attempts on headless routes
+	ServerError      Fault = "server-error"     // 500 server_error on headless and verify routes
+	SignupsClosed    Fault = "signups-closed"   // 404 on /api/apps/auth/register
 )
 
 // Client is the one registered client.
@@ -79,6 +100,22 @@ type code struct {
 	expires time.Time
 }
 
+type mfaChallenge struct {
+	user    User
+	expires time.Time
+}
+
+// AppCall records one request received on /api/apps/auth/* or
+// /api/auth/verify/{token}. Secrets, passwords and tokens are not recorded.
+type AppCall struct {
+	Method    string
+	Route     string
+	ClientID  string
+	HasBasic  bool
+	BasicOK   bool
+	Turnstile string
+}
+
 // Issuer is the fixture. Serve it at Issuer.URL.
 type Issuer struct {
 	URL    string
@@ -88,16 +125,20 @@ type Issuer struct {
 	kid    string
 	other  *rsa.PrivateKey // for BadSignature
 
-	mu        sync.Mutex
-	fault     Fault
-	requests  map[string]request
-	codes     map[string]code
-	exchanges int
-	Now       func() time.Time
+	mu           sync.Mutex
+	fault        Fault
+	requests     map[string]request
+	codes        map[string]code
+	challenges   map[string]mfaChallenge
+	resetTokens  map[string]bool
+	verifyTokens map[string]bool
+	appCalls     []AppCall
+	exchanges    int
+	Now          func() time.Time
 }
 
 // New makes an issuer that will be served at url, with one client and
-// these users by name.
+// these users by name. If users is nil, DefaultUsers() is used.
 func New(url string, client Client, users map[string]User) (*Issuer, error) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -107,10 +148,59 @@ func New(url string, client Client, users map[string]User) (*Issuer, error) {
 	if err != nil {
 		return nil, err
 	}
+	copied := make(map[string]User)
+	if users == nil {
+		copied = DefaultUsers()
+	} else {
+		for k, v := range users {
+			copied[k] = v
+		}
+	}
 	return &Issuer{
-		URL: strings.TrimRight(url, "/"), client: client, users: users, key: key, kid: "fixture-1", other: other,
-		requests: map[string]request{}, codes: map[string]code{}, Now: time.Now,
+		URL: strings.TrimRight(url, "/"), client: client, users: copied, key: key, kid: "fixture-1", other: other,
+		requests: map[string]request{}, codes: map[string]code{},
+		challenges: map[string]mfaChallenge{}, resetTokens: map[string]bool{}, verifyTokens: map[string]bool{},
+		Now: time.Now,
 	}, nil
+}
+
+// AddUser adds or replaces a fixture user by name.
+func (i *Issuer) AddUser(name string, u User) {
+	i.mu.Lock()
+	i.users[name] = u
+	i.mu.Unlock()
+}
+
+// AddResetToken registers a one-time password reset token accepted by
+// /api/apps/auth/reset.
+func (i *Issuer) AddResetToken(token string) {
+	i.mu.Lock()
+	i.resetTokens[token] = true
+	i.mu.Unlock()
+}
+
+// AddVerifyToken registers a one-time email verification token accepted by
+// /api/auth/verify/{token}.
+func (i *Issuer) AddVerifyToken(token string) {
+	i.mu.Lock()
+	i.verifyTokens[token] = true
+	i.mu.Unlock()
+}
+
+// AppCalls returns a copy of the recorded trusted-app and verify requests.
+func (i *Issuer) AppCalls() []AppCall {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	out := make([]AppCall, len(i.appCalls))
+	copy(out, i.appCalls)
+	return out
+}
+
+// ResetAppCalls clears the recorded trusted-app and verify requests.
+func (i *Issuer) ResetAppCalls() {
+	i.mu.Lock()
+	i.appCalls = nil
+	i.mu.Unlock()
 }
 
 // SetFault makes every later sign-in misbehave this way.
@@ -175,8 +265,186 @@ func (i *Issuer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/oidc/token":
 		i.token(w, r)
 	default:
+		if strings.HasPrefix(r.URL.Path, "/api/apps/auth/") {
+			i.appAuth(w, r, strings.TrimPrefix(r.URL.Path, "/api/apps/auth/"))
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/auth/verify/") {
+			i.verify(w, r, strings.TrimPrefix(r.URL.Path, "/api/auth/verify/"))
+			return
+		}
 		http.NotFound(w, r)
 	}
+}
+
+func (i *Issuer) appAuth(w http.ResponseWriter, r *http.Request, route string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	id, secret, basic := r.BasicAuth()
+	var body map[string]string
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body)
+
+	i.mu.Lock()
+	client := i.client
+	basicOK := basic && id == client.ID && subtle.ConstantTimeCompare([]byte(secret), []byte(client.Secret)) == 1
+	i.appCalls = append(i.appCalls, AppCall{
+		Method:    r.Method,
+		Route:     route,
+		ClientID:  id,
+		HasBasic:  basic,
+		BasicOK:   basicOK,
+		Turnstile: r.Header.Get("X-Turnstile-Token"),
+	})
+	fault := i.fault
+	now := i.Now()
+	if !basicOK {
+		i.mu.Unlock()
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	if route == "register" && fault == SignupsClosed {
+		i.mu.Unlock()
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return
+	}
+	if fault == ServerError {
+		i.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		return
+	}
+	if fault == RateLimited {
+		i.mu.Unlock()
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too_many_attempts"})
+		return
+	}
+	if fault == CaptchaRequired && (route == "login" || route == "register" || route == "resend" || route == "forgot") {
+		i.mu.Unlock()
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "captcha_required"})
+		return
+	}
+
+	switch route {
+	case "login":
+		names := make([]string, 0, len(i.users))
+		for name := range i.users {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		var matched *User
+		for _, name := range names {
+			u := i.users[name]
+			if u.Password != "" && strings.EqualFold(u.Email, body["email"]) &&
+				subtle.ConstantTimeCompare([]byte(body["password"]), []byte(u.Password)) == 1 {
+				cp := u
+				matched = &cp
+				break
+			}
+		}
+		if matched == nil {
+			i.mu.Unlock()
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		if !matched.EmailVerified {
+			i.mu.Unlock()
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "email_unverified"})
+			return
+		}
+		if matched.MFACode != "" {
+			ch := "fixture." + random()
+			i.challenges[ch] = mfaChallenge{user: *matched, expires: now.Add(300 * time.Second)}
+			i.mu.Unlock()
+			writeJSON(w, http.StatusAccepted, map[string]any{
+				"mfa_required": true,
+				"challenge_id": ch,
+				"expires_in":   300,
+			})
+			return
+		}
+		i.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]string{
+			"sub":   matched.Subject,
+			"email": matched.Email,
+			"name":  matched.Name,
+		})
+	case "mfa":
+		chID := body["challenge_id"]
+		ch, ok := i.challenges[chID]
+		if !ok || !now.Before(ch.expires) || subtle.ConstantTimeCompare([]byte(body["code"]), []byte(ch.user.MFACode)) != 1 {
+			i.mu.Unlock()
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		delete(i.challenges, chID)
+		i.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]string{
+			"sub":   ch.user.Subject,
+			"email": ch.user.Email,
+			"name":  ch.user.Name,
+		})
+	case "register":
+		i.mu.Unlock()
+		errs := map[string]any{}
+		if len(strings.TrimSpace(body["name"])) < 2 {
+			errs["name"] = []map[string]string{{"code": "length"}}
+		}
+		email := body["email"]
+		at := strings.IndexByte(email, '@')
+		if at <= 0 || at == len(email)-1 || strings.Contains(email, " ") {
+			errs["email"] = []map[string]string{{"code": "email"}}
+		}
+		if len(errs) > 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request", "errors": errs})
+			return
+		}
+		writeJSON(w, http.StatusOK, nil)
+	case "resend", "forgot":
+		i.mu.Unlock()
+		writeJSON(w, http.StatusOK, nil)
+	case "reset":
+		tok := body["token"]
+		if !i.resetTokens[tok] {
+			i.mu.Unlock()
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		delete(i.resetTokens, tok)
+		i.mu.Unlock()
+		writeJSON(w, http.StatusOK, nil)
+	default:
+		i.mu.Unlock()
+		http.NotFound(w, r)
+	}
+}
+
+func (i *Issuer) verify(w http.ResponseWriter, r *http.Request, token string) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	i.mu.Lock()
+	i.appCalls = append(i.appCalls, AppCall{
+		Method: r.Method,
+		Route:  "verify",
+	})
+	fault := i.fault
+	if fault == ServerError {
+		i.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		return
+	}
+	ok := i.verifyTokens[token]
+	if ok {
+		delete(i.verifyTokens, token)
+	}
+	i.mu.Unlock()
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	writeJSON(w, http.StatusOK, nil)
 }
 
 func (i *Issuer) authorize(w http.ResponseWriter, r *http.Request) {
@@ -205,14 +473,16 @@ func (i *Issuer) authorize(w http.ResponseWriter, r *http.Request) {
 	id := random()
 	i.mu.Lock()
 	i.requests[id] = req
+	names := make([]string, 0, len(i.users))
+	snapshot := make(map[string]User, len(i.users))
+	for name, u := range i.users {
+		names = append(names, name)
+		snapshot[name] = u
+	}
 	i.mu.Unlock()
 	if hint := q.Get("login_hint"); hint != "" {
 		i.finish(w, r, id, hint)
 		return
-	}
-	names := make([]string, 0, len(i.users))
-	for name := range i.users {
-		names = append(names, name)
 	}
 	sort.Strings(names)
 	title := "Sign in"
@@ -222,7 +492,7 @@ func (i *Issuer) authorize(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprintf(w, "<!doctype html><meta charset=utf-8><title>Fixture issuer</title><h1>Fixture issuer: %s</h1><p>Local stand-in for Grid. Choose who you are.</p><ul>", title)
 	for _, name := range names {
-		u := i.users[name]
+		u := snapshot[name]
 		fmt.Fprintf(w, `<li><a href="/oidc/approve?req=%s&amp;user=%s">%s &lt;%s&gt;%s</a></li>`,
 			url.QueryEscape(id), url.QueryEscape(name), html.EscapeString(u.Name), html.EscapeString(u.Email), map[bool]string{true: "", false: " (email not verified)"}[u.EmailVerified])
 	}
@@ -238,8 +508,9 @@ func (i *Issuer) finish(w http.ResponseWriter, r *http.Request, id, user string)
 	req, ok := i.requests[id]
 	delete(i.requests, id)
 	fault := i.fault
+	_, known := i.users[user]
 	i.mu.Unlock()
-	if _, known := i.users[user]; !ok || !known {
+	if !ok || !known {
 		http.Error(w, "unknown request or user", http.StatusBadRequest)
 		return
 	}
@@ -299,7 +570,9 @@ func (i *Issuer) token(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "invalid_grant"})
 		return
 	}
+	i.mu.Lock()
 	user := i.users[got.user]
+	i.mu.Unlock()
 	claims := map[string]any{
 		"iss": i.URL, "sub": user.Subject, "aud": client.ID,
 		"exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(), "nonce": got.nonce,
