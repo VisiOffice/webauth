@@ -31,6 +31,10 @@
 
 - `New`, its routes, cookies, hooks and `/api/auth/session` JSON are
   unchanged for apps upgrading from v0.1.0.
+- `New` and `NewHeadless` now start an hourly sweep goroutine per `Auth`; call
+  `Close` on shutdown (apps that never do keep one idle goroutine per `Auth`);
+  expired in-memory sessions are now removed by that sweep and on lookup,
+  rather than on each new sign-in.
 
 ## v0.1.0
 
