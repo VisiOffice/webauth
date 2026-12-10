@@ -128,6 +128,53 @@ func NewHeadless(_ context.Context, cfg Config, h HeadlessConfig, hooks Hooks) (
 	return a, nil
 }
 
+// CheckAccountAPI probes Grid's trusted-app account API to verify that Grid
+// is reachable and accepts this app's client credentials (and lists the client
+// in settings.trusted_apps). It is only supported on a headless Auth.
+//
+// It POSTs the JSON string "probe" to {AccountAPI}/api/apps/auth/mfa with
+// HTTP Basic credentials. Grid authenticates the app first (no Turnstile on
+// this route) and then rejects the body shape with 4xx, so:
+//   - 401 returns an error explaining that Grid refused the credentials or
+//     does not list the client in settings.trusted_apps.
+//   - a network failure or 5xx returns an error saying Grid could not be
+//     reached.
+//   - any other status (such as 400, 415 or 422) returns nil.
+func (a *Auth) CheckAccountAPI(ctx context.Context) error {
+	if a.headless == nil {
+		return errors.New("webauth: CheckAccountAPI is only supported in headless mode")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, gridTimeout)
+	defer cancel()
+
+	endpoint := a.headless.AccountAPI + "/api/apps/auth/mfa"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(`"probe"`))
+	if err != nil {
+		return fmt.Errorf("webauth: could not reach Grid account API (status 0): %w", err)
+	}
+	req.SetBasicAuth(a.cfg.ClientID, a.cfg.ClientSecret)
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := a.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("webauth: could not reach Grid account API (status 0): %w", err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxGridReplyBytes))
+	_ = res.Body.Close()
+
+	switch {
+	case res.StatusCode == http.StatusUnauthorized:
+		return fmt.Errorf("webauth: Grid refused this app's client id (%q) or secret, or the client is not in Grid's settings.trusted_apps", a.cfg.ClientID)
+	case res.StatusCode >= 500:
+		return fmt.Errorf("webauth: could not reach Grid account API (status %d)", res.StatusCode)
+	default:
+		return nil
+	}
+}
+
 func (a *Auth) mfaCookie() string { return a.cookie("_mfa") }
 
 func cookieValue(r *http.Request, name string) string {

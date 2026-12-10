@@ -4,7 +4,7 @@
 
 ### Added
 
-- **Headless sign-in mode (`NewHeadless`, `HeadlessConfig`)**: server-rendered
+- **Headless sign-in mode (`NewHeadless`, `HeadlessConfig`, `CheckAccountAPI`)**: server-rendered
   sign-in, signup, two-step MFA, resend, forgot-password, reset-password and
   email-verification pages backed by Grid's trusted-app account API
   (`/api/apps/auth/*` and `/api/auth/verify/{token}`), producing the exact same

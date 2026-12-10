@@ -85,6 +85,9 @@ auth, err := webauth.NewHeadless(ctx, webauth.Config{
 	SessionEnded: func(s *webauth.Session) {},
 })
 defer auth.Close()
+if err := auth.CheckAccountAPI(ctx); err != nil {
+	return err
+}
 auth.Routes(mux)
 ```
 
@@ -119,7 +122,11 @@ passed to `Hooks.AfterSignIn`.
 ### What Grid and Cloudflare need for headless mode
 
 1. **Grid `settings.trusted_apps`**: list the app's OIDC `ClientID` in
-   `settings.trusted_apps`. Without it Grid refuses `/api/apps/auth/*`.
+   `settings.trusted_apps`. Without it Grid refuses `/api/apps/auth/*` with
+   `401` — the same status it returns for a wrong password — so every sign-in
+   would look like a wrong password. Call `auth.CheckAccountAPI(ctx)` at
+   startup and refuse to start (or report unhealthy) on error, because sign-in
+   cannot work until Grid lists the client with matching credentials.
 2. **Cloudflare Turnstile**: add the app's hostname (for example
    `app.visiwrite.app`) to the suite Turnstile widget's allowed hostnames
    whenever `TurnstileSiteKey` is set.

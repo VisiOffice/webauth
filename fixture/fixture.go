@@ -284,7 +284,7 @@ func (i *Issuer) appAuth(w http.ResponseWriter, r *http.Request, route string) {
 	}
 	id, secret, basic := r.BasicAuth()
 	var body map[string]string
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body)
+	decodeErr := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body)
 
 	i.mu.Lock()
 	client := i.client
@@ -322,6 +322,11 @@ func (i *Issuer) appAuth(w http.ResponseWriter, r *http.Request, route string) {
 	if fault == CaptchaRequired && (route == "login" || route == "register" || route == "resend" || route == "forgot") {
 		i.mu.Unlock()
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "captcha_required"})
+		return
+	}
+	if decodeErr != nil || body == nil {
+		i.mu.Unlock()
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Bad Request"})
 		return
 	}
 

@@ -1202,3 +1202,128 @@ func TestHeadlessConfigValidationAndAccountAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckAccountAPI(t *testing.T) {
+	// Redirect Auth must return an error saying headless mode is required.
+	redir := start(t)
+	t.Cleanup(redir.auth.Close)
+	if err := redir.auth.CheckAccountAPI(context.Background()); err == nil || !strings.Contains(err.Error(), "headless") {
+		t.Fatalf("CheckAccountAPI on redirect Auth = %v, want headless-only error", err)
+	}
+
+	// Valid credentials against fixture (fixture returns 422 for `"probe"` after Basic auth).
+	hh := startHeadless(t, nil, nil)
+	if err := hh.auth.CheckAccountAPI(context.Background()); err != nil {
+		t.Fatalf("CheckAccountAPI with valid credentials = %v, want nil", err)
+	}
+	calls := hh.issuer.AppCalls()
+	if len(calls) != 1 || calls[0].Method != http.MethodPost || calls[0].Route != "mfa" ||
+		!calls[0].HasBasic || !calls[0].BasicOK || calls[0].Turnstile != "" {
+		t.Fatalf("unexpected CheckAccountAPI fixture call: %+v", calls)
+	}
+	if logs := hh.recordedLogs(); len(logs) != 0 {
+		t.Fatalf("successful CheckAccountAPI logged unexpectedly: %v", logs)
+	}
+
+	// Wrong secret (401) names cause and never includes the secret.
+	const badSecret = "super-secret-wrong-value"
+	wrongSecretAuth, err := webauth.NewHeadless(context.Background(), webauth.Config{
+		Issuer:       hh.issuerSrv.URL,
+		ClientID:     testClientID,
+		ClientSecret: badSecret,
+		PublicOrigin: hh.srv.URL,
+	}, webauth.HeadlessConfig{Product: "VisiWrite"}, webauth.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(wrongSecretAuth.Close)
+	err = wrongSecretAuth.CheckAccountAPI(context.Background())
+	if err == nil {
+		t.Fatal("CheckAccountAPI with wrong secret = nil, want error")
+	}
+	if !strings.Contains(err.Error(), "settings.trusted_apps") {
+		t.Fatalf("401 error does not mention settings.trusted_apps: %v", err)
+	}
+	if strings.Contains(err.Error(), badSecret) {
+		t.Fatalf("401 error leaked client secret: %v", err)
+	}
+
+	// Unknown / untrusted client id (401) names cause and never includes the secret.
+	wrongClientAuth, err := webauth.NewHeadless(context.Background(), webauth.Config{
+		Issuer:       hh.issuerSrv.URL,
+		ClientID:     "untrusted-client",
+		ClientSecret: testSecret,
+		PublicOrigin: hh.srv.URL,
+	}, webauth.HeadlessConfig{Product: "VisiWrite"}, webauth.Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(wrongClientAuth.Close)
+	err = wrongClientAuth.CheckAccountAPI(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "settings.trusted_apps") {
+		t.Fatalf("CheckAccountAPI with untrusted client = %v, want trusted_apps error", err)
+	}
+	if strings.Contains(err.Error(), testSecret) {
+		t.Fatalf("untrusted-client error leaked client secret: %v", err)
+	}
+
+	// Grid 5xx returns an error saying Grid could not be reached with the status.
+	hh.issuer.SetFault(fixture.ServerError)
+	err = hh.auth.CheckAccountAPI(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "could not reach") || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("CheckAccountAPI on 500 = %v, want unreachable error with status 500", err)
+	}
+	if strings.Contains(err.Error(), testSecret) {
+		t.Fatalf("500 error leaked client secret: %v", err)
+	}
+
+	// Network failure returns an error saying Grid could not be reached.
+	hh.issuer.SetFault(fixture.None)
+	hh.issuerSrv.Close()
+	err = hh.auth.CheckAccountAPI(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "could not reach") {
+		t.Fatalf("CheckAccountAPI on network failure = %v, want unreachable error", err)
+	}
+	if strings.Contains(err.Error(), testSecret) {
+		t.Fatalf("network error leaked client secret: %v", err)
+	}
+
+	// Verify exact request wire format and that 400, 415 and 422 all return nil.
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity} {
+		var (
+			gotMethod, gotPath, gotCT, gotTurnstile, gotBody, gotID, gotSecret string
+			gotBasic                                                           bool
+		)
+		probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotMethod = r.Method
+			gotPath = r.URL.Path
+			gotCT = r.Header.Get("Content-Type")
+			gotTurnstile = r.Header.Get("X-Turnstile-Token")
+			gotID, gotSecret, gotBasic = r.BasicAuth()
+			raw, _ := io.ReadAll(r.Body)
+			gotBody = string(raw)
+			w.WriteHeader(status)
+		}))
+		t.Cleanup(probeSrv.Close)
+
+		a, err := webauth.NewHeadless(context.Background(), webauth.Config{
+			Issuer:       probeSrv.URL,
+			ClientID:     testClientID,
+			ClientSecret: testSecret,
+			PublicOrigin: "http://127.0.0.1:8080",
+		}, webauth.HeadlessConfig{Product: "VisiWrite"}, webauth.Hooks{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(a.Close)
+
+		if err := a.CheckAccountAPI(context.Background()); err != nil {
+			t.Fatalf("CheckAccountAPI with status %d = %v, want nil", status, err)
+		}
+		if gotMethod != http.MethodPost || gotPath != "/api/apps/auth/mfa" || gotCT != "application/json" ||
+			gotTurnstile != "" || gotBody != `"probe"` || !gotBasic || gotID != testClientID || gotSecret != testSecret {
+			t.Fatalf("status %d probe request mismatch: method=%q path=%q ct=%q turnstile=%q body=%q basic=%v id=%q",
+				status, gotMethod, gotPath, gotCT, gotTurnstile, gotBody, gotBasic, gotID)
+		}
+	}
+}
