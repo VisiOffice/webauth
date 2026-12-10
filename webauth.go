@@ -87,6 +87,14 @@ type Config struct {
 	FailedPath string
 	// Logf receives why a sign-in failed. Default log.Printf.
 	Logf func(format string, args ...any)
+
+	// Sessions persists live sessions. Nil uses NewMemoryStore().
+	Sessions SessionStore
+	// ValidCache is how long Valid caches a positive lookup from Sessions.
+	// Zero uses the default (5 seconds); a negative value disables caching.
+	// A delete on this server clears its cache entry at once; another server
+	// sharing the store may honour a deleted session for up to ValidCache.
+	ValidCache time.Duration
 }
 
 // Identity is who signed in. Apps key on (Issuer, Subject) and must not
@@ -129,8 +137,13 @@ type transaction struct {
 	expires    time.Time
 }
 
-// Auth is the relying party and the session store. Sessions and pending
-// sign-ins are held in memory: a restart signs everyone out.
+type validEntry struct {
+	validUntil time.Time
+	sessionExp time.Time
+}
+
+// Auth is the relying party (or headless account handler) and session manager.
+// Call Close when shutting down to stop the background expired-session sweep.
 type Auth struct {
 	cfg      Config
 	hooks    Hooks
@@ -138,10 +151,25 @@ type Auth struct {
 	verifier *oidc.IDTokenVerifier
 	ctx      context.Context
 
-	mu       sync.Mutex
-	pending  map[string]*transaction // by state
-	sessions map[string]*Session     // by ID
+	sessions SessionStore
+	validTTL time.Duration
+
+	mu         sync.Mutex
+	pending    map[string]*transaction // by state
+	validCache map[string]validEntry   // by session ID
+	validGen   uint64
+
+	closeOnce sync.Once
+	stopCh    chan struct{}
+	sweepDone chan struct{}
+	sweepCtx  context.Context
+	sweepStop context.CancelFunc
 }
+
+const (
+	defaultValidCache = 5 * time.Second
+	sweepInterval     = time.Hour
+)
 
 // Limits on what an unauthenticated browser can make the server hold.
 const (
@@ -149,23 +177,20 @@ const (
 	maxPending           = 10000
 )
 
-// New fetches the issuer's discovery document and checks the
-// configuration. It refuses a production configuration that is not
-// https end to end, and a development one that is not loopback.
-func New(ctx context.Context, cfg Config, hooks Hooks) (*Auth, error) {
+func validateConfig(cfg Config) (Config, error) {
 	if cfg.Issuer == "" || cfg.ClientID == "" || cfg.ClientSecret == "" || cfg.PublicOrigin == "" {
-		return nil, errors.New("webauth: issuer, client id, client secret and public origin are required")
+		return cfg, errors.New("webauth: issuer, client id, client secret and public origin are required")
 	}
 	origin, err := url.Parse(cfg.PublicOrigin)
 	if err != nil || origin.Host == "" || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" || origin.User != nil {
-		return nil, fmt.Errorf("webauth: public origin %q is not scheme://host[:port]", cfg.PublicOrigin)
+		return cfg, fmt.Errorf("webauth: public origin %q is not scheme://host[:port]", cfg.PublicOrigin)
 	}
 	if cfg.Production {
 		if origin.Scheme != "https" || !strings.HasPrefix(cfg.Issuer, "https://") {
-			return nil, errors.New("webauth: production needs an https origin and an https issuer")
+			return cfg, errors.New("webauth: production needs an https origin and an https issuer")
 		}
 	} else if origin.Scheme != "http" || !loopbackHost(origin.Hostname()) {
-		return nil, fmt.Errorf("webauth: outside production the origin must be http on a loopback address, not %q", cfg.PublicOrigin)
+		return cfg, fmt.Errorf("webauth: outside production the origin must be http on a loopback address, not %q", cfg.PublicOrigin)
 	}
 	if cfg.SessionTTL == 0 {
 		cfg.SessionTTL = 12 * time.Hour
@@ -173,24 +198,107 @@ func New(ctx context.Context, cfg Config, hooks Hooks) (*Auth, error) {
 	if cfg.TransactionTTL == 0 {
 		cfg.TransactionTTL = 10 * time.Minute
 	}
-	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Second}
-	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
 	if cfg.CookiePrefix == "" {
 		cfg.CookiePrefix = "visi"
 	} else if !cookieToken(cfg.CookiePrefix) {
-		return nil, fmt.Errorf("webauth: cookie prefix %q may only hold letters, digits, '-' and '_'", cfg.CookiePrefix)
+		return cfg, fmt.Errorf("webauth: cookie prefix %q may only hold letters, digits, '-' and '_'", cfg.CookiePrefix)
 	}
 	if cfg.FailedPath == "" {
 		cfg.FailedPath = FailedPath
 	} else if SafeReturn(cfg.FailedPath) != cfg.FailedPath {
-		return nil, fmt.Errorf("webauth: failed path %q is not an app-relative path", cfg.FailedPath)
+		return cfg, fmt.Errorf("webauth: failed path %q is not an app-relative path", cfg.FailedPath)
 	}
 	if cfg.Logf == nil {
 		cfg.Logf = log.Printf
+	}
+	return cfg, nil
+}
+
+func newBaseAuth(cfg Config, hooks Hooks) *Auth {
+	store := cfg.Sessions
+	if store == nil {
+		store = newMemoryStore(cfg.Now)
+	}
+	validTTL := cfg.ValidCache
+	if validTTL == 0 {
+		validTTL = defaultValidCache
+	} else if validTTL < 0 {
+		validTTL = 0
+	}
+	sweepCtx, sweepStop := context.WithCancel(context.Background())
+	a := &Auth{
+		cfg:        cfg,
+		hooks:      hooks,
+		sessions:   store,
+		validTTL:   validTTL,
+		pending:    make(map[string]*transaction),
+		validCache: make(map[string]validEntry),
+		stopCh:     make(chan struct{}),
+		sweepDone:  make(chan struct{}),
+		sweepCtx:   sweepCtx,
+		sweepStop:  sweepStop,
+	}
+	a.startSweeper()
+	return a
+}
+
+func (a *Auth) startSweeper() {
+	go func() {
+		defer close(a.sweepDone)
+		ticker := time.NewTicker(sweepInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-a.stopCh:
+				return
+			case <-ticker.C:
+				now := a.cfg.Now()
+				a.mu.Lock()
+				a.sweepLocked(now)
+				a.mu.Unlock()
+				ctx, cancel := context.WithTimeout(a.sweepCtx, 30*time.Second)
+				err := a.sessions.DeleteExpired(ctx, now)
+				cancel()
+				if err != nil && a.sweepCtx.Err() == nil {
+					a.cfg.Logf("webauth: session sweep failed: %v", err)
+				}
+			}
+		}
+	}()
+}
+
+// Close stops the background expired-session sweep. It is safe to call more
+// than once and on an Auth whose sweep timer never started.
+func (a *Auth) Close() {
+	if a == nil {
+		return
+	}
+	a.closeOnce.Do(func() {
+		if a.sweepStop != nil {
+			a.sweepStop()
+		}
+		if a.stopCh != nil {
+			close(a.stopCh)
+		}
+	})
+	if a.sweepDone != nil {
+		<-a.sweepDone
+	}
+}
+
+// New fetches the issuer's discovery document and checks the
+// configuration. It refuses a production configuration that is not
+// https end to end, and a development one that is not loopback.
+func New(ctx context.Context, cfg Config, hooks Hooks) (*Auth, error) {
+	cfg, err := validateConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Second}
 	}
 	ctx = oidc.ClientContext(ctx, cfg.HTTPClient)
 	// NewProvider refuses a discovery document whose issuer is not
@@ -214,21 +322,16 @@ func New(ctx context.Context, cfg Config, hooks Hooks) (*Auth, error) {
 	}
 	endpoint := provider.Endpoint()
 	endpoint.AuthStyle = oauth2.AuthStyleInHeader // client_secret_basic, never the body
-	a := &Auth{
-		cfg:   cfg,
-		hooks: hooks,
-		oauth: oauth2.Config{
-			ClientID:     cfg.ClientID,
-			ClientSecret: cfg.ClientSecret,
-			Endpoint:     endpoint,
-			RedirectURL:  cfg.PublicOrigin + CallbackPath,
-			Scopes:       []string{oidc.ScopeOpenID, "email", "profile"},
-		},
-		verifier: provider.VerifierContext(ctx, &oidc.Config{ClientID: cfg.ClientID, Now: cfg.Now}),
-		ctx:      ctx,
-		pending:  make(map[string]*transaction),
-		sessions: make(map[string]*Session),
+	a := newBaseAuth(cfg, hooks)
+	a.oauth = oauth2.Config{
+		ClientID:     cfg.ClientID,
+		ClientSecret: cfg.ClientSecret,
+		Endpoint:     endpoint,
+		RedirectURL:  cfg.PublicOrigin + CallbackPath,
+		Scopes:       []string{oidc.ScopeOpenID, "email", "profile"},
 	}
+	a.verifier = provider.VerifierContext(ctx, &oidc.Config{ClientID: cfg.ClientID, Now: cfg.Now})
+	a.ctx = ctx
 	return a, nil
 }
 
@@ -407,11 +510,18 @@ func (a *Auth) sweepLocked(now time.Time) {
 			delete(a.pending, k)
 		}
 	}
-	for k, s := range a.sessions {
-		if !now.Before(s.Expires) {
-			delete(a.sessions, k)
+	for k, e := range a.validCache {
+		if !now.Before(e.validUntil) || !now.Before(e.sessionExp) {
+			delete(a.validCache, k)
 		}
 	}
+}
+
+func (a *Auth) invalidateValid(id string) {
+	a.mu.Lock()
+	delete(a.validCache, id)
+	a.validGen++
+	a.mu.Unlock()
 }
 
 // failure is why a callback did not sign anyone in. It is logged; the
@@ -517,7 +627,11 @@ func (a *Auth) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, "the email is not verified")
 		return
 	}
-	s := a.startSession(w, r, Identity{Issuer: idt.Issuer, Subject: claims.Subject, Email: claims.Email, Name: claims.Name})
+	s, err := a.startSession(w, r, Identity{Issuer: idt.Issuer, Subject: claims.Subject, Email: claims.Email, Name: claims.Name})
+	if err != nil {
+		a.fail(w, r, "could not save session")
+		return
+	}
 	next := t.returnPath
 	if a.hooks.AfterSignIn != nil {
 		next = SafeReturn(a.hooks.AfterSignIn(s, t.intent, t.returnPath))
@@ -539,41 +653,49 @@ func sanitize(s string) string {
 
 // startSession issues a fresh session and drops any the browser had, so a
 // session ID chosen before sign-in never becomes a signed-in one.
-func (a *Auth) startSession(w http.ResponseWriter, r *http.Request, id Identity) *Session {
+func (a *Auth) startSession(w http.ResponseWriter, r *http.Request, id Identity) (*Session, error) {
 	token := random(32)
 	now := a.cfg.Now()
 	s := &Session{ID: sessionID(token), Identity: id, Created: now, Expires: now.Add(a.cfg.SessionTTL)}
 	var old *Session
-	a.mu.Lock()
-	if c, err := r.Cookie(a.sessionCookie()); err == nil {
-		old = a.sessions[sessionID(c.Value)]
-		delete(a.sessions, sessionID(c.Value))
+	if c, err := r.Cookie(a.sessionCookie()); err == nil && c.Value != "" {
+		oldID := sessionID(c.Value)
+		a.invalidateValid(oldID)
+		deleted, err := a.sessions.Delete(r.Context(), oldID)
+		if err != nil {
+			a.cfg.Logf("webauth: session delete failed: %v", err)
+		} else {
+			old = deleted
+		}
 	}
-	a.sessions[s.ID] = s
-	a.mu.Unlock()
+	if err := a.sessions.Put(r.Context(), s); err != nil {
+		a.cfg.Logf("webauth: session save failed: %v", err)
+		if old != nil && a.hooks.SessionEnded != nil {
+			a.hooks.SessionEnded(old)
+		}
+		return nil, err
+	}
 	if old != nil && a.hooks.SessionEnded != nil {
 		a.hooks.SessionEnded(old)
 	}
 	a.setCookie(w, a.sessionCookie(), token, int(a.cfg.SessionTTL/time.Second))
-	return s
+	return s, nil
 }
 
-// Current is the request's live session.
+// Current is the request's live session. Store errors are logged and treated
+// as signed out.
 func (a *Auth) Current(r *http.Request) (*Session, bool) {
 	c, err := r.Cookie(a.sessionCookie())
 	if err != nil || c.Value == "" {
 		return nil, false
 	}
 	id := sessionID(c.Value)
-	now := a.cfg.Now()
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	s := a.sessions[id]
-	if s == nil {
+	s, err := a.sessions.Get(r.Context(), id)
+	if err != nil {
+		a.cfg.Logf("webauth: session lookup failed: %v", err)
 		return nil, false
 	}
-	if !now.Before(s.Expires) {
-		delete(a.sessions, id)
+	if s == nil || !a.cfg.Now().Before(s.Expires) {
 		return nil, false
 	}
 	return s, true
@@ -581,12 +703,53 @@ func (a *Auth) Current(r *http.Request) (*Session, bool) {
 
 // Valid reports whether a session is still live: not logged out, not
 // replaced, not expired. Long-lived responses check it before each write.
+// Positive answers are cached for Config.ValidCache (default 5 seconds); a
+// delete on this Auth clears the entry at once, while another server sharing
+// the SessionStore may honour a deleted session for up to ValidCache.
 func (a *Auth) Valid(id string) bool {
+	if id == "" {
+		return false
+	}
 	now := a.cfg.Now()
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	s := a.sessions[id]
-	return s != nil && now.Before(s.Expires)
+	if a.validTTL > 0 {
+		if e, ok := a.validCache[id]; ok {
+			if now.Before(e.validUntil) && now.Before(e.sessionExp) {
+				a.mu.Unlock()
+				return true
+			}
+			delete(a.validCache, id)
+		}
+	}
+	gen := a.validGen
+	a.mu.Unlock()
+
+	baseCtx := a.sweepCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+	s, err := a.sessions.Get(ctx, id)
+	cancel()
+	if err != nil {
+		a.cfg.Logf("webauth: session lookup failed: %v", err)
+		return false
+	}
+	if s == nil || !now.Before(s.Expires) {
+		return false
+	}
+	if a.validTTL > 0 {
+		until := now.Add(a.validTTL)
+		if s.Expires.Before(until) {
+			until = s.Expires
+		}
+		a.mu.Lock()
+		if a.validGen == gen {
+			a.validCache[id] = validEntry{validUntil: until, sessionExp: s.Expires}
+		}
+		a.mu.Unlock()
+	}
+	return true
 }
 
 // HandleSession is GET /api/auth/session.
@@ -620,11 +783,15 @@ func (a *Auth) HandleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var s *Session
-	if c, err := r.Cookie(a.sessionCookie()); err == nil {
-		a.mu.Lock()
-		s = a.sessions[sessionID(c.Value)]
-		delete(a.sessions, sessionID(c.Value))
-		a.mu.Unlock()
+	if c, err := r.Cookie(a.sessionCookie()); err == nil && c.Value != "" {
+		id := sessionID(c.Value)
+		a.invalidateValid(id)
+		deleted, err := a.sessions.Delete(r.Context(), id)
+		if err != nil {
+			a.cfg.Logf("webauth: session delete failed: %v", err)
+		} else {
+			s = deleted
+		}
 	}
 	a.setCookie(w, a.sessionCookie(), "", -1)
 	if s != nil && a.hooks.SessionEnded != nil {
