@@ -134,6 +134,7 @@ type transaction struct {
 	nonce      string
 	returnPath string
 	intent     string
+	silent     bool // a quick check (prompt=none)
 	expires    time.Time
 }
 
@@ -301,29 +302,41 @@ func New(ctx context.Context, cfg Config, hooks Hooks) (*Auth, error) {
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Second}
 	}
+	a := newBaseAuth(cfg, hooks)
+	if err := a.discover(ctx); err != nil {
+		a.Close()
+		return nil, err
+	}
+	return a, nil
+}
+
+// discover fetches the issuer's discovery document and sets up the code
+// flow: the redirect mode's sign-in, and the suite quick check in headless
+// mode.
+func (a *Auth) discover(ctx context.Context) error {
+	cfg := a.cfg
 	ctx = oidc.ClientContext(ctx, cfg.HTTPClient)
 	// NewProvider refuses a discovery document whose issuer is not
 	// exactly cfg.Issuer.
 	provider, err := oidc.NewProvider(ctx, cfg.Issuer)
 	if err != nil {
-		return nil, fmt.Errorf("webauth: discovery: %w", err)
+		return fmt.Errorf("webauth: discovery: %w", err)
 	}
 	var meta struct {
 		Methods []string `json:"code_challenge_methods_supported"`
 		Auth    []string `json:"token_endpoint_auth_methods_supported"`
 	}
 	if err := provider.Claims(&meta); err != nil {
-		return nil, fmt.Errorf("webauth: discovery: %w", err)
+		return fmt.Errorf("webauth: discovery: %w", err)
 	}
 	if !contains(meta.Methods, "S256") {
-		return nil, errors.New("webauth: the issuer does not offer S256 PKCE")
+		return errors.New("webauth: the issuer does not offer S256 PKCE")
 	}
 	if len(meta.Auth) > 0 && !contains(meta.Auth, "client_secret_basic") {
-		return nil, errors.New("webauth: the issuer does not offer client_secret_basic")
+		return errors.New("webauth: the issuer does not offer client_secret_basic")
 	}
 	endpoint := provider.Endpoint()
 	endpoint.AuthStyle = oauth2.AuthStyleInHeader // client_secret_basic, never the body
-	a := newBaseAuth(cfg, hooks)
 	a.oauth = oauth2.Config{
 		ClientID:     cfg.ClientID,
 		ClientSecret: cfg.ClientSecret,
@@ -333,7 +346,7 @@ func New(ctx context.Context, cfg Config, hooks Hooks) (*Auth, error) {
 	}
 	a.verifier = provider.VerifierContext(ctx, &oidc.Config{ClientID: cfg.ClientID, Now: cfg.Now})
 	a.ctx = ctx
-	return a, nil
+	return nil
 }
 
 func contains(list []string, s string) bool {
@@ -473,6 +486,12 @@ func (a *Auth) Login(w http.ResponseWriter, r *http.Request) {
 // arrive in the same browser; one browser may have several sign-ins in
 // flight, one per tab.
 func (a *Auth) BeginLogin(w http.ResponseWriter, r *http.Request, returnPath, intent string, signup bool) {
+	a.beginLogin(w, r, returnPath, intent, signup, false)
+}
+
+// beginLogin is BeginLogin; silent asks the issuer with prompt=none whether
+// the browser is already signed in there (the suite quick check).
+func (a *Auth) beginLogin(w http.ResponseWriter, r *http.Request, returnPath, intent string, signup, silent bool) {
 	NoStore(w)
 	browser := ""
 	if c, err := r.Cookie(a.browserCookie()); err == nil && len(c.Value) == 43 {
@@ -487,6 +506,7 @@ func (a *Auth) BeginLogin(w http.ResponseWriter, r *http.Request, returnPath, in
 		nonce:      random(32),
 		returnPath: SafeReturn(returnPath),
 		intent:     intent,
+		silent:     silent,
 		expires:    now.Add(a.cfg.TransactionTTL),
 	}
 	state := random(32)
@@ -510,6 +530,9 @@ func (a *Auth) BeginLogin(w http.ResponseWriter, r *http.Request, returnPath, in
 	opts := []oauth2.AuthCodeOption{oidc.Nonce(t.nonce), oauth2.S256ChallengeOption(t.verifier)}
 	if signup {
 		opts = append(opts, oauth2.SetAuthURLParam("screen_hint", "signup"))
+	}
+	if silent {
+		opts = append(opts, oauth2.SetAuthURLParam("prompt", "none"))
 	}
 	http.Redirect(w, r, a.oauth.AuthCodeURL(state, opts...), http.StatusSeeOther)
 }
@@ -543,10 +566,21 @@ func (a *Auth) fail(w http.ResponseWriter, r *http.Request, why failure) {
 	http.Redirect(w, r, a.cfg.FailedPath, http.StatusSeeOther)
 }
 
+// failCheck ends a quick check that did not sign anyone in: the person gets
+// the app's own sign-in page, which the check cookie keeps from checking
+// again. login_required is the ordinary answer for a signed-out browser and
+// is not logged.
+func (a *Auth) failCheck(w http.ResponseWriter, r *http.Request, returnPath string, why failure) {
+	if why != "the issuer answered login_required" {
+		a.cfg.Logf("webauth: quick check failed: %s", why)
+	}
+	http.Redirect(w, r, withReturn(LoginPath, SafeReturn(returnPath)), http.StatusSeeOther)
+}
+
 // HandleCallback is GET /auth/callback. In headless mode it redirects to
-// /auth/login.
+// /auth/login, unless suite sign-in is on: then it finishes quick checks.
 func (a *Auth) HandleCallback(w http.ResponseWriter, r *http.Request) {
-	if a.headless != nil {
+	if a.headless != nil && !a.headless.SuiteSignIn {
 		if r.Method == http.MethodPost && !a.SameOrigin(r) {
 			http.Error(w, "Same-origin POST required", http.StatusForbidden)
 			return
@@ -565,9 +599,15 @@ func (a *Auth) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	fail := a.fail
+	if a.headless != nil {
+		// Only quick checks come back here in headless mode; an unknown one
+		// still lands on the sign-in page.
+		fail = func(w http.ResponseWriter, r *http.Request, why failure) { a.failCheck(w, r, "/", why) }
+	}
 	state := q.Get("state")
 	if state == "" {
-		a.fail(w, r, "no state")
+		fail(w, r, "no state")
 		return
 	}
 	// One-time: the transaction is gone whatever happens next.
@@ -577,59 +617,63 @@ func (a *Auth) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	delete(a.pending, state)
 	a.mu.Unlock()
 	if t == nil {
-		a.fail(w, r, "unknown or used state")
+		fail(w, r, "unknown or used state")
 		return
 	}
+	if t.silent {
+		returnPath := t.returnPath
+		fail = func(w http.ResponseWriter, r *http.Request, why failure) { a.failCheck(w, r, returnPath, why) }
+	}
 	if !now.Before(t.expires) {
-		a.fail(w, r, "the sign-in took too long")
+		fail(w, r, "the sign-in took too long")
 		return
 	}
 	c, err := r.Cookie(a.browserCookie())
 	if err != nil {
-		a.fail(w, r, "no browser binding")
+		fail(w, r, "no browser binding")
 		return
 	}
 	if b := digest(c.Value); subtle.ConstantTimeCompare(b[:], t.browser[:]) != 1 {
-		a.fail(w, r, "the state belongs to another browser")
+		fail(w, r, "the state belongs to another browser")
 		return
 	}
 	if !q.Has("iss") || q.Get("iss") != a.cfg.Issuer {
-		a.fail(w, r, "the callback's iss is missing or is not the issuer")
+		fail(w, r, "the callback's iss is missing or is not the issuer")
 		return
 	}
 	if e := q.Get("error"); e != "" {
-		a.fail(w, r, failure("the issuer answered "+sanitize(e)))
+		fail(w, r, failure("the issuer answered "+sanitize(e)))
 		return
 	}
 	code := q.Get("code")
 	if code == "" {
-		a.fail(w, r, "no code")
+		fail(w, r, "no code")
 		return
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
 	defer cancel()
 	token, err := a.oauth.Exchange(ctx, code, oauth2.VerifierOption(t.verifier))
 	if err != nil {
-		a.fail(w, r, failure("the code exchange failed: "+sanitize(err.Error())))
+		fail(w, r, failure("the code exchange failed: "+sanitize(err.Error())))
 		return
 	}
 	raw, ok := token.Extra("id_token").(string)
 	if !ok || raw == "" {
-		a.fail(w, r, "no ID token")
+		fail(w, r, "no ID token")
 		return
 	}
 	// Signature against the issuer's published keys, iss, aud and exp.
 	idt, err := a.verifier.Verify(ctx, raw)
 	if err != nil {
-		a.fail(w, r, failure("the ID token did not verify: "+sanitize(err.Error())))
+		fail(w, r, failure("the ID token did not verify: "+sanitize(err.Error())))
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(idt.Nonce), []byte(t.nonce)) != 1 {
-		a.fail(w, r, "the ID token's nonce is not this sign-in's")
+		fail(w, r, "the ID token's nonce is not this sign-in's")
 		return
 	}
 	if idt.IssuedAt.IsZero() || idt.IssuedAt.After(now.Add(time.Minute)) {
-		a.fail(w, r, "the ID token's iat is missing or in the future")
+		fail(w, r, "the ID token's iat is missing or in the future")
 		return
 	}
 	var claims struct {
@@ -639,21 +683,21 @@ func (a *Auth) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		Name          string          `json:"name"`
 	}
 	if err := idt.Claims(&claims); err != nil {
-		a.fail(w, r, "the ID token's claims are unreadable")
+		fail(w, r, "the ID token's claims are unreadable")
 		return
 	}
 	if claims.Subject == "" || claims.Email == "" {
-		a.fail(w, r, "the ID token has no sub or no email")
+		fail(w, r, "the ID token has no sub or no email")
 		return
 	}
 	// email_verified must be the JSON boolean true: not "true", not absent.
 	if string(claims.EmailVerified) != "true" {
-		a.fail(w, r, "the email is not verified")
+		fail(w, r, "the email is not verified")
 		return
 	}
 	s, err := a.startSession(w, r, Identity{Issuer: idt.Issuer, Subject: claims.Subject, Email: claims.Email, Name: claims.Name})
 	if err != nil {
-		a.fail(w, r, "could not save session")
+		fail(w, r, "could not save session")
 		return
 	}
 	next := t.returnPath
@@ -821,6 +865,14 @@ func (a *Auth) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	if s != nil && a.hooks.SessionEnded != nil {
 		a.hooks.SessionEnded(s)
 	}
+	if a.headless != nil && a.headless.SuiteSignIn {
+		// The suite session is still signed in: no quick check for a while,
+		// so this browser is not signed straight back in, and the page is
+		// told where to end the suite session too.
+		a.setCookie(w, a.checkCookie(), "1", checkCookieTTL)
+		WriteJSON(w, http.StatusOK, map[string]string{"signOut": a.suiteSignOut()})
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -838,6 +890,9 @@ func (a *Auth) Routes(mux *http.ServeMux) {
 		mux.HandleFunc(StylesheetPath, a.HandleStylesheet)
 	} else {
 		mux.HandleFunc(SignupPath, a.Login)
+	}
+	if a.headless != nil && a.headless.SuiteSignIn {
+		mux.HandleFunc(HandoffPath, a.HandleHandoff)
 	}
 	mux.HandleFunc(CallbackPath, a.HandleCallback)
 	mux.HandleFunc(SessionPath, a.HandleSession)

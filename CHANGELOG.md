@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.3.0
+
+### Added
+
+- **Suite sign-in (`HeadlessConfig.SuiteSignIn`)**, off by default. Headless
+  apps share one sign-in through the issuer:
+  - a `prompt=none` quick check before the sign-in page;
+  - a browser-bound hand-off of sign-ins made on the app's own pages (new
+    route `HandoffPath`, `/auth/handoff`, and `(*Auth).HandleHandoff`);
+  - an issuer sign-out URL returned by `POST /api/auth/logout`
+    (`200 {"signOut"}` instead of `204`, only with the setting on).
+- **Fixture issuer**: `prompt=none`, `/oidc/handoff`,
+  `/api/apps/auth/handoff`, `/oidc/handoff/finish` and `/oidc/signout`, with
+  `SignInSuite`, `SuiteUser`, `SuiteCookie` and `HandoffCookie`.
+
+### Changed
+
+- With `SuiteSignIn`, `/auth/callback` finishes quick checks in headless
+  mode, and any failed check lands on the sign-in page. Without it, headless
+  mode is unchanged.
+
 ## v0.2.0
 
 ### Added
