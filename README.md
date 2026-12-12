@@ -119,6 +119,35 @@ is capped at 16 KiB (413 over it). Return paths are read from `return` or
 `return_to`, carried through every form, checked with `SafeReturn`, and
 passed to `Hooks.AfterSignIn`.
 
+### Suite sign-in (`HeadlessConfig.SuiteSignIn`)
+
+With `SuiteSignIn: true`, a headless app shares one sign-in with the rest of
+the suite through the issuer. The protocol is in Grid's
+`docs/suite-sign-in.md`. The setting is off by default, and nothing changes
+until it is set.
+
+- **Quick check.** `GET /auth/login` first asks the issuer, with
+  `prompt=none`, whether the browser is signed in there. If it is, the person
+  is signed in here with no form and lands on `return`. If not, the
+  sign-in page shows. A cookie (`<prefix>_checked`, 10 minutes) keeps a
+  browser from being checked twice in a row.
+- **Hand-off.** A sign-in on these pages, including after two-step or a
+  confirmed email, is passed on to the issuer: issuer `/oidc/handoff`,
+  then `GET /auth/handoff` here, then issuer `/oidc/handoff/finish`, then
+  `return`. The issuer's ticket only works in the browser that signed in.
+  If any step fails, the browser still lands on `return`, signed in here.
+- **Sign-out.** `POST /api/auth/logout` answers `200 {"signOut": url}`
+  instead of `204`. The page should then send the browser to `url`, the
+  issuer page that ends the suite session and returns to the app's `/`.
+  Until it does, this browser isn't quick-checked again for 10 minutes.
+
+It needs:
+
+- `Auth.Callback()` (`<origin>/auth/callback`) registered as a redirect URI
+  of the client in Grid. The quick check uses the ordinary code flow.
+- The issuer's discovery reachable at startup. `NewHeadless` fetches it,
+  as `New` does.
+
 ### What Grid and Cloudflare need for headless mode
 
 1. **Grid `settings.trusted_apps`**: list the app's OIDC `ClientID` in

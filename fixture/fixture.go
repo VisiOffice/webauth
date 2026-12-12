@@ -135,7 +135,24 @@ type Issuer struct {
 	appCalls     []AppCall
 	exchanges    int
 	Now          func() time.Time
+
+	// The suite session (Grid's docs/suite-sign-in.md): browsers signed in
+	// on the issuer, by the value of their fixture_suite cookie, and pending
+	// hand-off tickets.
+	suite    map[string]string
+	handoffs map[string]handoff
 }
+
+type handoff struct {
+	user, challenge, returnTo string
+	expires                   time.Time
+}
+
+// Cookie names the fixture sets on the browser for the suite session.
+const (
+	SuiteCookie   = "fixture_suite"
+	HandoffCookie = "fixture_handoff"
+)
 
 // New makes an issuer that will be served at url, with one client and
 // these users by name. If users is nil, DefaultUsers() is used.
@@ -160,6 +177,7 @@ func New(url string, client Client, users map[string]User) (*Issuer, error) {
 		URL: strings.TrimRight(url, "/"), client: client, users: copied, key: key, kid: "fixture-1", other: other,
 		requests: map[string]request{}, codes: map[string]code{},
 		challenges: map[string]mfaChallenge{}, resetTokens: map[string]bool{}, verifyTokens: map[string]bool{},
+		suite: map[string]string{}, handoffs: map[string]handoff{},
 		Now: time.Now,
 	}, nil
 }
@@ -264,6 +282,12 @@ func (i *Issuer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		i.approve(w, r)
 	case "/oidc/token":
 		i.token(w, r)
+	case "/oidc/handoff":
+		i.handoffStart(w, r)
+	case "/oidc/handoff/finish":
+		i.handoffFinish(w, r)
+	case "/oidc/signout":
+		i.signOut(w, r)
 	default:
 		if strings.HasPrefix(r.URL.Path, "/api/apps/auth/") {
 			i.appAuth(w, r, strings.TrimPrefix(r.URL.Path, "/api/apps/auth/"))
@@ -408,6 +432,22 @@ func (i *Issuer) appAuth(w http.ResponseWriter, r *http.Request, route string) {
 	case "resend", "forgot":
 		i.mu.Unlock()
 		writeJSON(w, http.StatusOK, nil)
+	case "handoff":
+		var user string
+		for name, u := range i.users {
+			if u.Subject != "" && u.Subject == body["sub"] {
+				user = name
+			}
+		}
+		if user == "" || len(body["challenge"]) != 43 || !sameOrigin(body["return_to"], client.RedirectURI) {
+			i.mu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+			return
+		}
+		ticket := random()
+		i.handoffs[ticket] = handoff{user: user, challenge: body["challenge"], returnTo: body["return_to"], expires: now.Add(60 * time.Second)}
+		i.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"url": i.URL + "/oidc/handoff/finish?ticket=" + url.QueryEscape(ticket), "expires_in": 60})
 	case "reset":
 		tok := body["token"]
 		if !i.resetTokens[tok] {
@@ -485,6 +525,18 @@ func (i *Issuer) authorize(w http.ResponseWriter, r *http.Request) {
 		snapshot[name] = u
 	}
 	i.mu.Unlock()
+	if q.Get("prompt") == "none" {
+		if user := i.suiteUser(r); user != "" {
+			i.finish(w, r, id, user)
+			return
+		}
+		i.mu.Lock()
+		delete(i.requests, id)
+		i.mu.Unlock()
+		back := url.Values{"state": {req.state}, "iss": {i.URL}, "error": {"login_required"}}
+		http.Redirect(w, r, req.redirect+"?"+back.Encode(), http.StatusSeeOther)
+		return
+	}
 	if hint := q.Get("login_hint"); hint != "" {
 		i.finish(w, r, id, hint)
 		return
@@ -635,4 +687,111 @@ func (i *Issuer) token(w http.ResponseWriter, r *http.Request) {
 	i.exchanges++
 	i.mu.Unlock()
 	writeJSON(w, 200, out)
+}
+
+func sameOrigin(raw, registered string) bool {
+	u, err := url.Parse(raw)
+	reg, err2 := url.Parse(registered)
+	return err == nil && err2 == nil && u.IsAbs() && u.User == nil && u.Fragment == "" &&
+		u.Scheme == reg.Scheme && u.Host == reg.Host
+}
+
+func cookie(r *http.Request, name string) string {
+	if c, err := r.Cookie(name); err == nil {
+		return c.Value
+	}
+	return ""
+}
+
+func (i *Issuer) suiteUser(r *http.Request) string {
+	v := cookie(r, SuiteCookie)
+	if v == "" {
+		return ""
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.suite[v]
+}
+
+// SuiteUser is who the browser holding this fixture_suite cookie value is
+// signed in as on the issuer, or "".
+func (i *Issuer) SuiteUser(cookieValue string) string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.suite[cookieValue]
+}
+
+// SignInSuite signs a browser in on the issuer as user and returns the
+// fixture_suite cookie value to give it.
+func (i *Issuer) SignInSuite(user string) string {
+	v := random()
+	i.mu.Lock()
+	i.suite[v] = user
+	i.mu.Unlock()
+	return v
+}
+
+func challengeOf(v string) string {
+	sum := sha256.Sum256([]byte(v))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// handoffStart is GET /oidc/handoff: mark the browser, send it back with the
+// mark's challenge.
+func (i *Issuer) handoffStart(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	i.mu.Lock()
+	client := i.client
+	i.mu.Unlock()
+	if q.Get("client_id") != client.ID || !sameOrigin(q.Get("return_to"), client.RedirectURI) {
+		http.Error(w, "unknown app or return address", http.StatusBadRequest)
+		return
+	}
+	mark := random() + random()[:11]
+	http.SetCookie(w, &http.Cookie{Name: HandoffCookie, Value: mark, Path: "/", MaxAge: 300, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	back, _ := url.Parse(q.Get("return_to"))
+	bq := back.Query()
+	bq.Set("handoff_challenge", challengeOf(mark))
+	back.RawQuery = bq.Encode()
+	http.Redirect(w, r, back.String(), http.StatusSeeOther)
+}
+
+// handoffFinish is GET /oidc/handoff/finish: spend the ticket and, in the
+// browser that started the hand-off, sign it in on the issuer.
+func (i *Issuer) handoffFinish(w http.ResponseWriter, r *http.Request) {
+	ticket := r.URL.Query().Get("ticket")
+	i.mu.Lock()
+	h, ok := i.handoffs[ticket]
+	delete(i.handoffs, ticket)
+	now := i.Now()
+	i.mu.Unlock()
+	if !ok || !now.Before(h.expires) {
+		http.Error(w, "this link has expired or was already used", http.StatusUnauthorized)
+		return
+	}
+	if mark := cookie(r, HandoffCookie); mark != "" && subtle.ConstantTimeCompare([]byte(challengeOf(mark)), []byte(h.challenge)) == 1 {
+		v := i.SignInSuite(h.user)
+		http.SetCookie(w, &http.Cookie{Name: SuiteCookie, Value: v, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	}
+	http.SetCookie(w, &http.Cookie{Name: HandoffCookie, Value: "", Path: "/", MaxAge: -1})
+	http.Redirect(w, r, h.returnTo, http.StatusSeeOther)
+}
+
+// signOut is the issuer's sign-out page, done on the server here.
+func (i *Issuer) signOut(w http.ResponseWriter, r *http.Request) {
+	if v := cookie(r, SuiteCookie); v != "" {
+		i.mu.Lock()
+		delete(i.suite, v)
+		i.mu.Unlock()
+	}
+	http.SetCookie(w, &http.Cookie{Name: SuiteCookie, Value: "", Path: "/", MaxAge: -1})
+	i.mu.Lock()
+	client := i.client
+	i.mu.Unlock()
+	q := r.URL.Query()
+	if q.Get("client_id") == client.ID && sameOrigin(q.Get("return_to"), client.RedirectURI) {
+		http.Redirect(w, r, q.Get("return_to"), http.StatusSeeOther)
+		return
+	}
+	fmt.Fprint(w, "You are signed out.")
 }

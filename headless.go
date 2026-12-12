@@ -26,6 +26,9 @@ const (
 	ResetPath      = "/auth/reset"
 	VerifyPath     = "/auth/verify"
 	StylesheetPath = "/auth/account.css"
+	// HandoffPath is where the issuer returns the browser during the suite
+	// sign-in hand-off (HeadlessConfig.SuiteSignIn).
+	HandoffPath = "/auth/handoff"
 )
 
 const (
@@ -34,7 +37,12 @@ const (
 	maxGridReplyBytes = 64 << 10
 	gridTimeout       = 15 * time.Second
 	mfaCookieTTL      = 300
-	maxChallengeLen   = 512
+	// A quick check runs at most once per browser in this window, so a
+	// signed-out browser is never bounced to the issuer in a loop.
+	checkCookieTTL = 600
+	// The hand-off must come back within this long after a sign-in.
+	handoffCookieTTL = 300
+	maxChallengeLen  = 512
 )
 
 // HeadlessConfig configures the package's own sign-in, signup, two-step and
@@ -52,6 +60,17 @@ type HeadlessConfig struct {
 	Stylesheet string
 	// SignupMessage is the line under "Create your account". Optional.
 	SignupMessage string
+	// SuiteSignIn shares one sign-in across the suite through the issuer
+	// (Grid's docs/suite-sign-in.md). With it on:
+	//   - GET /auth/login first asks the issuer, with prompt=none, whether
+	//     the browser is signed in there; if so the person is signed in here
+	//     with no form. It needs /auth/callback registered with the issuer
+	//     (Auth.Callback) and makes NewHeadless fetch the issuer's discovery.
+	//   - A sign-in on these pages is passed on to the issuer (GET
+	//     /auth/handoff), so the person's other apps find them signed in.
+	//   - POST /api/auth/logout answers 200 {"signOut": url}: the page should
+	//     send the browser there to end the suite session as well.
+	SuiteSignIn bool
 }
 
 //go:embed account.css
@@ -85,8 +104,8 @@ func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastRe
 
 // NewHeadless builds an Auth that serves its own sign-in, signup, two-step and
 // password pages and verifies credentials with Grid's trusted-app account API.
-// No OIDC discovery request is made.
-func NewHeadless(_ context.Context, cfg Config, h HeadlessConfig, hooks Hooks) (*Auth, error) {
+// No OIDC discovery request is made unless h.SuiteSignIn is set.
+func NewHeadless(ctx context.Context, cfg Config, h HeadlessConfig, hooks Hooks) (*Auth, error) {
 	cfg, err := validateConfig(cfg)
 	if err != nil {
 		return nil, err
@@ -125,6 +144,12 @@ func NewHeadless(_ context.Context, cfg Config, h HeadlessConfig, hooks Hooks) (
 	}
 	a := newBaseAuth(cfg, hooks)
 	a.headless = &h
+	if h.SuiteSignIn {
+		if err := a.discover(ctx); err != nil {
+			a.Close()
+			return nil, err
+		}
+	}
 	return a, nil
 }
 
@@ -176,6 +201,20 @@ func (a *Auth) CheckAccountAPI(ctx context.Context) error {
 }
 
 func (a *Auth) mfaCookie() string { return a.cookie("_mfa") }
+
+func (a *Auth) checkCookie() string { return a.cookie("_checked") }
+
+func (a *Auth) handoffCookie() string { return a.cookie("_handoff") }
+
+func (a *Auth) issuerURL(path string, q url.Values) string {
+	return strings.TrimRight(a.cfg.Issuer, "/") + path + "?" + q.Encode()
+}
+
+// suiteSignOut is the issuer page that ends the suite session and returns
+// here.
+func (a *Auth) suiteSignOut() string {
+	return a.issuerURL("/oidc/signout", url.Values{"client_id": {a.cfg.ClientID}, "return_to": {a.cfg.PublicOrigin + "/"}})
+}
 
 func cookieValue(r *http.Request, name string) string {
 	if c, err := r.Cookie(name); err == nil {
@@ -427,8 +466,54 @@ func (a *Auth) headlessSignIn(w http.ResponseWriter, r *http.Request, raw []byte
 	if a.hooks.AfterSignIn != nil {
 		next = SafeReturn(a.hooks.AfterSignIn(s, "", ret))
 	}
+	if a.headless.SuiteSignIn {
+		// Pass the sign-in on to the issuer, which comes back to
+		// HandleHandoff with the browser's challenge.
+		a.setCookie(w, a.handoffCookie(), "1", handoffCookieTTL)
+		back := a.cfg.PublicOrigin + HandoffPath + "?" + url.Values{"next": {next}}.Encode()
+		next = a.issuerURL("/oidc/handoff", url.Values{"client_id": {a.cfg.ClientID}, "return_to": {back}})
+	}
 	http.Redirect(w, r, next, http.StatusSeeOther)
 	return true
+}
+
+// HandleHandoff is GET /auth/handoff, the hand-off's middle step: the issuer
+// has marked this browser and sends back its challenge; the server asks Grid
+// for a ticket bound to it, for the person signed in here, and the browser
+// takes it to the issuer, which returns it to next. It runs only right after
+// a sign-in on these pages (the hand-off cookie). Whatever goes wrong, the
+// browser continues to next: the person is signed in here either way.
+func (a *Auth) HandleHandoff(w http.ResponseWriter, r *http.Request) {
+	NoStore(w)
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	q := r.URL.Query()
+	next := SafeReturn(q.Get("next"))
+	pending := cookieValue(r, a.handoffCookie()) != ""
+	a.setCookie(w, a.handoffCookie(), "", -1)
+	s, ok := a.Current(r)
+	challenge := q.Get("handoff_challenge")
+	if !pending || !ok || challenge == "" || len(challenge) > 64 {
+		http.Redirect(w, r, next, http.StatusSeeOther)
+		return
+	}
+	g := a.grid(r.Context(), "handoff", map[string]string{
+		"sub":       s.Identity.Subject,
+		"challenge": challenge,
+		"return_to": a.cfg.PublicOrigin + next,
+	}, "")
+	var reply struct {
+		URL string `json:"url"`
+	}
+	finish := strings.TrimRight(a.cfg.Issuer, "/") + "/oidc/handoff/finish?"
+	if g.Status != http.StatusOK || json.Unmarshal(g.Body, &reply) != nil || !strings.HasPrefix(reply.URL, finish) {
+		http.Redirect(w, r, next, http.StatusSeeOther)
+		return
+	}
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	http.Redirect(w, r, reply.URL, http.StatusSeeOther)
 }
 
 func (a *Auth) handleIdentity(w http.ResponseWriter, r *http.Request, g gridReply, ret, email string, again func(string)) {
@@ -491,6 +576,12 @@ func (a *Auth) handleHeadlessLogin(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		ret := returnParam(r.URL.Query())
+		if a.headless.SuiteSignIn && cookieValue(r, a.checkCookie()) == "" {
+			// Ask the issuer first, once per window; see SuiteSignIn.
+			a.setCookie(w, a.checkCookie(), "1", checkCookieTTL)
+			a.beginLogin(w, r, ret, "", false, true)
+			return
+		}
 		msg := ""
 		if r.URL.Query().Get("confirmed") == "1" {
 			msg = "Your email is confirmed. Sign in to continue."
