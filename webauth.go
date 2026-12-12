@@ -95,6 +95,12 @@ type Config struct {
 	// A delete on this server clears its cache entry at once; another server
 	// sharing the store may honour a deleted session for up to ValidCache.
 	ValidCache time.Duration
+
+	// QuickCheck enables silent prompt=none checks with the issuer in redirect
+	// mode via (*Auth).QuickCheck, and sets the _checked cookie on logout so a
+	// signed-out browser is not signed straight back in. Off by default.
+	// Headless mode uses HeadlessConfig.SuiteSignIn instead.
+	QuickCheck bool
 }
 
 // Identity is who signed in. Apps key on (Issuer, Subject) and must not
@@ -171,6 +177,9 @@ type Auth struct {
 const (
 	defaultValidCache = 5 * time.Second
 	sweepInterval     = time.Hour
+	// A quick check runs at most once per browser in this window, so a
+	// signed-out browser is never bounced to the issuer in a loop.
+	checkCookieTTL = 600
 )
 
 // Limits on what an unauthenticated browser can make the server hold.
@@ -389,6 +398,22 @@ func (a *Auth) sessionCookie() string { return a.cookie("_session") }
 
 func (a *Auth) browserCookie() string { return a.cookie("_signin") }
 
+func (a *Auth) checkCookie() string { return a.cookie("_checked") }
+
+func cookieValue(r *http.Request, name string) string {
+	if c, err := r.Cookie(name); err == nil {
+		return c.Value
+	}
+	return ""
+}
+
+func returnParam(v url.Values) string {
+	if s := v.Get("return"); s != "" {
+		return SafeReturn(s)
+	}
+	return SafeReturn(v.Get("return_to"))
+}
+
 // setCookie writes a host-only cookie: no Domain, Path /, HttpOnly,
 // SameSite=Lax (the issuer's redirect back is a top-level GET), and
 // Secure in production.
@@ -477,7 +502,7 @@ func (a *Auth) Login(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	a.BeginLogin(w, r, r.URL.Query().Get("return"), "", r.URL.Path == SignupPath)
+	a.BeginLogin(w, r, returnParam(r.URL.Query()), "", r.URL.Path == SignupPath)
 }
 
 // BeginLogin sends the browser to the issuer. returnPath is made safe
@@ -489,10 +514,32 @@ func (a *Auth) BeginLogin(w http.ResponseWriter, r *http.Request, returnPath, in
 	a.beginLogin(w, r, returnPath, intent, signup, false)
 }
 
+// QuickCheck asks the issuer quietly (prompt=none) whether the browser is
+// already signed in there, once per 600 seconds. Call it on a signed-out
+// GET page before rendering a sign-in prompt.
+//
+// It returns true when it has written a redirect to the issuer; the caller
+// should then return without writing a response. It returns false without
+// writing anything when Config.QuickCheck is off, when this Auth is in
+// headless mode, when r is not a GET, when the browser already has a live
+// session, when the _checked cookie is already present, or when too many
+// sign-ins are already in progress.
+func (a *Auth) QuickCheck(w http.ResponseWriter, r *http.Request, returnPath string) bool {
+	if !a.cfg.QuickCheck || a.headless != nil || r.Method != http.MethodGet {
+		return false
+	}
+	if cookieValue(r, a.checkCookie()) != "" {
+		return false
+	}
+	if _, ok := a.Current(r); ok {
+		return false
+	}
+	return a.beginLogin(w, r, returnPath, "", false, true)
+}
+
 // beginLogin is BeginLogin; silent asks the issuer with prompt=none whether
 // the browser is already signed in there (the suite quick check).
-func (a *Auth) beginLogin(w http.ResponseWriter, r *http.Request, returnPath, intent string, signup, silent bool) {
-	NoStore(w)
+func (a *Auth) beginLogin(w http.ResponseWriter, r *http.Request, returnPath, intent string, signup, silent bool) bool {
 	browser := ""
 	if c, err := r.Cookie(a.browserCookie()); err == nil && len(c.Value) == 43 {
 		browser = c.Value
@@ -520,12 +567,20 @@ func (a *Auth) beginLogin(w http.ResponseWriter, r *http.Request, returnPath, in
 	}
 	if mine >= maxPendingPerBrowser || len(a.pending) >= maxPending {
 		a.mu.Unlock()
+		if silent && a.headless == nil {
+			return false
+		}
+		NoStore(w)
 		http.Error(w, "too many sign-ins in progress", http.StatusTooManyRequests)
-		return
+		return false
 	}
 	a.pending[state] = t
 	a.mu.Unlock()
 
+	NoStore(w)
+	if silent {
+		a.setCookie(w, a.checkCookie(), "1", checkCookieTTL)
+	}
 	a.setCookie(w, a.browserCookie(), browser, int(a.cfg.TransactionTTL/time.Second))
 	opts := []oauth2.AuthCodeOption{oidc.Nonce(t.nonce), oauth2.S256ChallengeOption(t.verifier)}
 	if signup {
@@ -535,6 +590,7 @@ func (a *Auth) beginLogin(w http.ResponseWriter, r *http.Request, returnPath, in
 		opts = append(opts, oauth2.SetAuthURLParam("prompt", "none"))
 	}
 	http.Redirect(w, r, a.oauth.AuthCodeURL(state, opts...), http.StatusSeeOther)
+	return true
 }
 
 func (a *Auth) sweepLocked(now time.Time) {
@@ -566,15 +622,21 @@ func (a *Auth) fail(w http.ResponseWriter, r *http.Request, why failure) {
 	http.Redirect(w, r, a.cfg.FailedPath, http.StatusSeeOther)
 }
 
-// failCheck ends a quick check that did not sign anyone in: the person gets
-// the app's own sign-in page, which the check cookie keeps from checking
-// again. login_required is the ordinary answer for a signed-out browser and
-// is not logged.
+// failCheck ends a quick check that did not sign anyone in: in headless
+// mode the person gets the app's own sign-in page, and in redirect mode
+// they return to the original page signed out. The check cookie keeps the
+// browser from checking again. login_required is the ordinary answer for a
+// signed-out browser and is not logged.
 func (a *Auth) failCheck(w http.ResponseWriter, r *http.Request, returnPath string, why failure) {
 	if why != "the issuer answered login_required" {
 		a.cfg.Logf("webauth: quick check failed: %s", why)
 	}
-	http.Redirect(w, r, withReturn(LoginPath, SafeReturn(returnPath)), http.StatusSeeOther)
+	ret := SafeReturn(returnPath)
+	if a.headless != nil {
+		http.Redirect(w, r, withReturn(LoginPath, ret), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, ret, http.StatusSeeOther)
 }
 
 // HandleCallback is GET /auth/callback. In headless mode it redirects to
@@ -606,18 +668,36 @@ func (a *Auth) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		fail = func(w http.ResponseWriter, r *http.Request, why failure) { a.failCheck(w, r, "/", why) }
 	}
 	state := q.Get("state")
-	if state == "" {
+	if state == "" || len(q["state"]) != 1 {
 		fail(w, r, "no state")
 		return
 	}
-	// One-time: the transaction is gone whatever happens next.
+	// One-time: once the matching browser claims the transaction it is gone
+	// whatever happens next. Unbound callbacks never learn t.returnPath or
+	// consume another browser's in-flight sign-in.
 	now := a.cfg.Now()
+	c, cookieErr := r.Cookie(a.browserCookie())
 	a.mu.Lock()
 	t := a.pending[state]
-	delete(a.pending, state)
+	bound := t != nil && cookieErr == nil && c.Value != ""
+	if bound {
+		b := digest(c.Value)
+		bound = subtle.ConstantTimeCompare(b[:], t.browser[:]) == 1
+	}
+	if bound {
+		delete(a.pending, state)
+	}
 	a.mu.Unlock()
 	if t == nil {
 		fail(w, r, "unknown or used state")
+		return
+	}
+	if cookieErr != nil {
+		fail(w, r, "no browser binding")
+		return
+	}
+	if !bound {
+		fail(w, r, "the state belongs to another browser")
 		return
 	}
 	if t.silent {
@@ -628,16 +708,7 @@ func (a *Auth) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, "the sign-in took too long")
 		return
 	}
-	c, err := r.Cookie(a.browserCookie())
-	if err != nil {
-		fail(w, r, "no browser binding")
-		return
-	}
-	if b := digest(c.Value); subtle.ConstantTimeCompare(b[:], t.browser[:]) != 1 {
-		fail(w, r, "the state belongs to another browser")
-		return
-	}
-	if !q.Has("iss") || q.Get("iss") != a.cfg.Issuer {
+	if len(q["iss"]) != 1 || q.Get("iss") != a.cfg.Issuer {
 		fail(w, r, "the callback's iss is missing or is not the issuer")
 		return
 	}
@@ -646,7 +717,7 @@ func (a *Auth) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code := q.Get("code")
-	if code == "" {
+	if code == "" || len(q["code"]) != 1 {
 		fail(w, r, "no code")
 		return
 	}
@@ -872,6 +943,11 @@ func (a *Auth) HandleLogout(w http.ResponseWriter, r *http.Request) {
 		a.setCookie(w, a.checkCookie(), "1", checkCookieTTL)
 		WriteJSON(w, http.StatusOK, map[string]string{"signOut": a.suiteSignOut()})
 		return
+	}
+	if a.headless == nil && a.cfg.QuickCheck {
+		// The suite session is still signed in: no quick check for a while,
+		// so the next page shows signed out instead of signing straight back in.
+		a.setCookie(w, a.checkCookie(), "1", checkCookieTTL)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
