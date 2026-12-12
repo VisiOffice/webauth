@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.4.0
+
+### Added
+
+- **Quick check in redirect mode (`Config.QuickCheck`, `(*Auth).QuickCheck`)**,
+  off by default. When enabled on an `Auth` created with `New`:
+  - `(*Auth).QuickCheck(w, r, returnPath) bool` asks the issuer once with
+    `prompt=none` on a signed-out `GET` using the `<prefix>_checked` cookie
+    (600 s, `__Host-` in production), returning `true` if it wrote a redirect
+    and `false` without writing anything otherwise.
+  - `/auth/callback` finishes a quick check: `login_required` or any other
+    failure redirects back to the original safe `returnPath` signed out, with
+    no error page.
+  - `POST /api/auth/logout` sets the `<prefix>_checked` cookie (600 s) so the
+    next page stays signed out instead of signing straight back in.
+
+### Changed
+
+- Redirect mode's `Login` and `HandleSignup` now accept `return_to` as well as
+  `return` (checked with `SafeReturn`), matching headless mode.
+- `HandleCallback` verifies the browser-binding cookie before consuming an
+  in-flight transaction, so a callback from another browser is refused without
+  consuming the rightful browser's pending sign-in.
+- Headless mode and v0.3.0's public API are unchanged.
+
 ## v0.3.0
 
 ### Added

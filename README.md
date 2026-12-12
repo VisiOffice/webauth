@@ -57,11 +57,43 @@ the authorization code flow with `client_secret_basic` at the token endpoint;
 S256 PKCE; `iss` on the authorization response (RFC 9207), equal to the
 issuer exactly; and an ID token signed with a published key, carrying `sub`,
 `iat`, `nonce`, `email` and `email_verified` as the JSON boolean `true`.
-`/auth/signup` adds `screen_hint=signup`.
+`/auth/login` and `/auth/signup` read the return path from `return` or
+`return_to` (checked with `SafeReturn`); `/auth/signup` (and `BeginLogin` with
+`signup: true`) adds `screen_hint=signup`.
 
 Both `New` and `NewHeadless` refuse a production configuration that is not
 https end to end, and a development one whose origin is not http on a
 loopback address.
+
+### Quick check in redirect mode (`Config.QuickCheck`)
+
+With `Config.QuickCheck: true` (off by default), a redirect-mode app can
+silently pick up an existing suite session on signed-out pages before showing
+a sign-in prompt:
+
+```go
+if _, ok := auth.Current(r); !ok {
+	if auth.QuickCheck(w, r, r.URL.RequestURI()) {
+		return
+	}
+	serveSignInPrompt(w, r)
+	return
+}
+```
+
+- `(*Auth).QuickCheck(w, r, returnPath)` sends the browser once to the issuer
+  with `prompt=none` and sets the `<prefix>_checked` cookie (600 seconds,
+  `__Host-` in production), returning `true`. When `Config.QuickCheck` is off,
+  `r` is not a `GET`, the browser is already signed in, `<prefix>_checked` is
+  present, or too many sign-ins are in progress, it returns `false` without
+  writing anything.
+- `/auth/callback` finishes a quick check: on success it starts a session, runs
+  `Hooks.AfterSignIn`, and redirects to the safe return path. On
+  `login_required` (not logged) or any other failure (logged), it returns the
+  browser to the safe original `returnPath` signed out, with no error page, and
+  `<prefix>_checked` prevents a second check within 600 seconds.
+- `POST /api/auth/logout` returns `204` and sets `<prefix>_checked` (600 s) so
+  a reload stays signed out instead of signing straight back in.
 
 ## Headless sign-in
 
@@ -171,11 +203,12 @@ It needs:
 | `SessionTTL` | 12 hours | |
 | `TransactionTTL` | 10 minutes | how long a redirect sign-in may take |
 | `HTTPClient` | 10 s timeout (`New`) / 20 s (`NewHeadless`) | reaches the issuer / account API |
-| `CookiePrefix` | `visi` | cookies are `<prefix>_session`, `<prefix>_signin` (redirect) and `<prefix>_mfa` (headless), with `__Host-` in production. Browsers don't separate cookies by port, so apps sharing a development host need different prefixes. |
+| `CookiePrefix` | `visi` | cookies are `<prefix>_session`, `<prefix>_signin` (redirect), `<prefix>_checked` (quick check / suite sign-in) and `<prefix>_mfa` (headless), with `__Host-` in production. Browsers don't separate cookies by port, so apps sharing a development host need different prefixes. |
 | `FailedPath` | `/?signin=failed` | where a failed redirect sign-in lands; the reason is logged, not shown |
 | `Logf` | `log.Printf` | receives sign-in and store errors (never secrets) |
 | `Sessions` | `NewMemoryStore()` | `SessionStore` for persisting sessions |
 | `ValidCache` | 5 seconds | how long `Valid` caches a positive store lookup; `< 0` disables caching |
+| `QuickCheck` | `false` | enables `(*Auth).QuickCheck` (`prompt=none`) and logout `_checked` cookie in redirect mode |
 
 The `/api/auth/session` response is fixed as the suite's convention:
 
