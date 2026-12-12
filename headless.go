@@ -37,9 +37,6 @@ const (
 	maxGridReplyBytes = 64 << 10
 	gridTimeout       = 15 * time.Second
 	mfaCookieTTL      = 300
-	// A quick check runs at most once per browser in this window, so a
-	// signed-out browser is never bounced to the issuer in a loop.
-	checkCookieTTL = 600
 	// The hand-off must come back within this long after a sign-in.
 	handoffCookieTTL = 300
 	maxChallengeLen  = 512
@@ -202,8 +199,6 @@ func (a *Auth) CheckAccountAPI(ctx context.Context) error {
 
 func (a *Auth) mfaCookie() string { return a.cookie("_mfa") }
 
-func (a *Auth) checkCookie() string { return a.cookie("_checked") }
-
 func (a *Auth) handoffCookie() string { return a.cookie("_handoff") }
 
 func (a *Auth) issuerURL(path string, q url.Values) string {
@@ -214,20 +209,6 @@ func (a *Auth) issuerURL(path string, q url.Values) string {
 // here.
 func (a *Auth) suiteSignOut() string {
 	return a.issuerURL("/oidc/signout", url.Values{"client_id": {a.cfg.ClientID}, "return_to": {a.cfg.PublicOrigin + "/"}})
-}
-
-func cookieValue(r *http.Request, name string) string {
-	if c, err := r.Cookie(name); err == nil {
-		return c.Value
-	}
-	return ""
-}
-
-func returnParam(v url.Values) string {
-	if s := v.Get("return"); s != "" {
-		return SafeReturn(s)
-	}
-	return SafeReturn(v.Get("return_to"))
 }
 
 func withReturn(path, ret string) string {
@@ -578,7 +559,6 @@ func (a *Auth) handleHeadlessLogin(w http.ResponseWriter, r *http.Request) {
 		ret := returnParam(r.URL.Query())
 		if a.headless.SuiteSignIn && cookieValue(r, a.checkCookie()) == "" {
 			// Ask the issuer first, once per window; see SuiteSignIn.
-			a.setCookie(w, a.checkCookie(), "1", checkCookieTTL)
 			a.beginLogin(w, r, ret, "", false, true)
 			return
 		}
@@ -630,7 +610,7 @@ func (a *Auth) HandleSignup(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		a.BeginLogin(w, r, r.URL.Query().Get("return"), "", true)
+		a.BeginLogin(w, r, returnParam(r.URL.Query()), "", true)
 		return
 	}
 	switch r.Method {
