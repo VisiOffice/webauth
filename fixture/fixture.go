@@ -73,13 +73,16 @@ const (
 	VerifiedAsString Fault = "verified-as-string" // "email_verified":"true"
 	NoEmail          Fault = "no-email"
 	NoSubject        Fault = "no-subject"
-	BadSignature     Fault = "bad-signature" // signed by a key that is not published
-	UnknownKid       Fault = "unknown-kid"
-	NoIDToken        Fault = "no-id-token"
-	CaptchaRequired  Fault = "captcha-required" // 422 captcha_required on headless routes
-	RateLimited      Fault = "rate-limited"     // 429 too_many_attempts on headless routes
-	ServerError      Fault = "server-error"     // 500 server_error on headless and verify routes
-	SignupsClosed    Fault = "signups-closed"   // 404 on /api/apps/auth/register
+	// NoSID leaves sid out of the ID token, as an issuer without
+	// back-channel logout does.
+	NoSID           Fault = "no-sid"
+	BadSignature    Fault = "bad-signature" // signed by a key that is not published
+	UnknownKid      Fault = "unknown-kid"
+	NoIDToken       Fault = "no-id-token"
+	CaptchaRequired Fault = "captcha-required" // 422 captcha_required on headless routes
+	RateLimited     Fault = "rate-limited"     // 429 too_many_attempts on headless routes
+	ServerError     Fault = "server-error"     // 500 server_error on headless and verify routes
+	SignupsClosed   Fault = "signups-closed"   // 404 on /api/apps/auth/register
 )
 
 // Client is the one registered client.
@@ -97,6 +100,7 @@ type request struct {
 
 type code struct {
 	request
+	sid     string
 	expires time.Time
 }
 
@@ -141,6 +145,16 @@ type Issuer struct {
 	// hand-off tickets.
 	suite    map[string]string
 	handoffs map[string]handoff
+	// sids are the issuer sign-in session ids (the ID token's sid) of
+	// suite browsers, by fixture_suite cookie value; lastSID is the sid
+	// of the most recent ID token.
+	sids    map[string]string
+	lastSID string
+	// backchannelURI is the app's back-channel logout address, if set.
+	backchannelURI string
+	// BackchannelClient posts logout notices. Default http.DefaultClient
+	// with a 5 second timeout and no redirects followed.
+	BackchannelClient *http.Client
 }
 
 type handoff struct {
@@ -177,7 +191,7 @@ func New(url string, client Client, users map[string]User) (*Issuer, error) {
 		URL: strings.TrimRight(url, "/"), client: client, users: copied, key: key, kid: "fixture-1", other: other,
 		requests: map[string]request{}, codes: map[string]code{},
 		challenges: map[string]mfaChallenge{}, resetTokens: map[string]bool{}, verifyTokens: map[string]bool{},
-		suite: map[string]string{}, handoffs: map[string]handoff{},
+		suite: map[string]string{}, handoffs: map[string]handoff{}, sids: map[string]string{},
 		Now: time.Now,
 	}, nil
 }
@@ -585,7 +599,14 @@ func (i *Issuer) finish(w http.ResponseWriter, r *http.Request, id, user string)
 	} else {
 		c := random()
 		i.mu.Lock()
-		i.codes[c] = code{request: req, expires: i.Now().Add(60 * time.Second)}
+		sid := ""
+		if v := cookie(r, SuiteCookie); v != "" {
+			sid = i.sids[v]
+		}
+		if sid == "" {
+			sid = "sid-" + random()
+		}
+		i.codes[c] = code{request: req, sid: sid, expires: i.Now().Add(60 * time.Second)}
 		i.mu.Unlock()
 		back.Set("code", c)
 	}
@@ -634,6 +655,9 @@ func (i *Issuer) token(w http.ResponseWriter, r *http.Request) {
 		"iss": i.URL, "sub": user.Subject, "aud": client.ID,
 		"exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(), "nonce": got.nonce,
 		"email": user.Email, "email_verified": user.EmailVerified,
+	}
+	if got.sid != "" && fault != NoSID {
+		claims["sid"] = got.sid
 	}
 	if user.Name != "" {
 		claims["name"] = user.Name
@@ -685,6 +709,9 @@ func (i *Issuer) token(w http.ResponseWriter, r *http.Request) {
 	}
 	i.mu.Lock()
 	i.exchanges++
+	if s, ok := claims["sid"].(string); ok {
+		i.lastSID = s
+	}
 	i.mu.Unlock()
 	writeJSON(w, 200, out)
 }
@@ -727,8 +754,78 @@ func (i *Issuer) SignInSuite(user string) string {
 	v := random()
 	i.mu.Lock()
 	i.suite[v] = user
+	i.sids[v] = "sid-" + random()
 	i.mu.Unlock()
 	return v
+}
+
+// SuiteSID is the sid the issuer puts in ID tokens for the browser holding
+// this fixture_suite cookie value, or "".
+func (i *Issuer) SuiteSID(cookieValue string) string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.sids[cookieValue]
+}
+
+// LastSID is the sid of the most recent ID token the issuer returned.
+func (i *Issuer) LastSID() string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.lastSID
+}
+
+// LogoutToken is a back-channel logout token for the fixture's client, as
+// Grid sends it: typ logout+jwt, RS256 with the issuer's key, iss, aud, iat,
+// exp two minutes on, a fresh jti and the logout event. sub and sid are
+// included when non-empty. edit, when not nil, may change the claims and
+// headers before signing (for refusal tests); set Headers["typ"] to change
+// the type and UseOtherKey to sign with a key the issuer does not publish.
+func (i *Issuer) LogoutToken(sub, sid string, edit func(t *LogoutTokenParts)) string {
+	now := i.Now()
+	i.mu.Lock()
+	client := i.client
+	i.mu.Unlock()
+	t := &LogoutTokenParts{
+		Claims: map[string]any{
+			"iss": i.URL, "aud": client.ID, "iat": now.Unix(), "exp": now.Add(2 * time.Minute).Unix(),
+			"jti":    random(),
+			"events": map[string]any{"http://schemas.openid.net/event/backchannel-logout": map[string]any{}},
+		},
+		Headers: map[string]any{"typ": "logout+jwt"},
+	}
+	if sub != "" {
+		t.Claims["sub"] = sub
+	}
+	if sid != "" {
+		t.Claims["sid"] = sid
+	}
+	if edit != nil {
+		edit(t)
+	}
+	key := i.key
+	if t.UseOtherKey {
+		key = i.other
+	}
+	opts := (&jose.SignerOptions{}).WithHeader("kid", i.kid)
+	for k, v := range t.Headers {
+		opts = opts.WithHeader(jose.HeaderKey(k), v)
+	}
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key}, opts)
+	if err != nil {
+		panic(err)
+	}
+	raw, err := jwt.Signed(signer).Claims(t.Claims).Serialize()
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+
+// LogoutTokenParts is a logout token before signing; see LogoutToken.
+type LogoutTokenParts struct {
+	Claims      map[string]any
+	Headers     map[string]any
+	UseOtherKey bool
 }
 
 func challengeOf(v string) string {
@@ -781,8 +878,16 @@ func (i *Issuer) handoffFinish(w http.ResponseWriter, r *http.Request) {
 func (i *Issuer) signOut(w http.ResponseWriter, r *http.Request) {
 	if v := cookie(r, SuiteCookie); v != "" {
 		i.mu.Lock()
+		sid := i.sids[v]
+		sub := i.users[i.suite[v]].Subject
 		delete(i.suite, v)
+		delete(i.sids, v)
+		target := i.backchannelURI
 		i.mu.Unlock()
+		// Like Grid: tell the app its sessions from this sign-in ended.
+		if target != "" && sid != "" {
+			i.postLogout(target, i.LogoutToken(sub, sid, nil))
+		}
 	}
 	http.SetCookie(w, &http.Cookie{Name: SuiteCookie, Value: "", Path: "/", MaxAge: -1})
 	i.mu.Lock()
@@ -794,4 +899,39 @@ func (i *Issuer) signOut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fmt.Fprint(w, "You are signed out.")
+}
+
+// SetBackchannelLogoutURI registers the app's back-channel logout address.
+// The fixture posts a logout token (sub and sid) there when a browser signs
+// out at /oidc/signout. An empty uri clears it.
+func (i *Issuer) SetBackchannelLogoutURI(uri string) {
+	i.mu.Lock()
+	i.backchannelURI = uri
+	i.mu.Unlock()
+}
+
+// PostLogout posts logout_token to the registered back-channel address and
+// returns the status, as Grid would. It returns 0 when no address is set or
+// the post failed.
+func (i *Issuer) PostLogout(token string) int {
+	i.mu.Lock()
+	target := i.backchannelURI
+	i.mu.Unlock()
+	if target == "" {
+		return 0
+	}
+	return i.postLogout(target, token)
+}
+
+func (i *Issuer) postLogout(target, token string) int {
+	c := i.BackchannelClient
+	if c == nil {
+		c = &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	resp, err := c.PostForm(target, url.Values{"logout_token": {token}})
+	if err != nil {
+		return 0
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode
 }
