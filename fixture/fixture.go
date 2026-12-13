@@ -97,6 +97,7 @@ type request struct {
 
 type code struct {
 	request
+	sid     string
 	expires time.Time
 }
 
@@ -271,8 +272,10 @@ func (i *Issuer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"scopes_supported":                               []string{"openid", "email", "profile"},
 			"token_endpoint_auth_methods_supported":          []string{"client_secret_basic"},
 			"code_challenge_methods_supported":               []string{"S256"},
-			"claims_supported":                               []string{"iss", "sub", "aud", "exp", "iat", "nonce", "email", "email_verified", "name"},
+			"claims_supported":                               []string{"iss", "sub", "aud", "exp", "iat", "nonce", "email", "email_verified", "name", "sid"},
 			"authorization_response_iss_parameter_supported": true,
+			"backchannel_logout_supported":                   true,
+			"backchannel_logout_session_supported":           true,
 		})
 	case "/oidc/jwks":
 		writeJSON(w, 200, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &i.key.PublicKey, KeyID: i.kid, Algorithm: "RS256", Use: "sig"}}})
@@ -584,8 +587,14 @@ func (i *Issuer) finish(w http.ResponseWriter, r *http.Request, id, user string)
 		back.Set("error", "access_denied")
 	} else {
 		c := random()
+		// The browser session's sid: a signed-in suite browser keeps its
+		// own, any other sign-in starts a new one.
+		sid := "sid-" + random()
+		if v := cookie(r, SuiteCookie); v != "" {
+			sid = "sid-" + challengeOf(v)[:16]
+		}
 		i.mu.Lock()
-		i.codes[c] = code{request: req, expires: i.Now().Add(60 * time.Second)}
+		i.codes[c] = code{request: req, sid: sid, expires: i.Now().Add(60 * time.Second)}
 		i.mu.Unlock()
 		back.Set("code", c)
 	}
@@ -633,7 +642,7 @@ func (i *Issuer) token(w http.ResponseWriter, r *http.Request) {
 	claims := map[string]any{
 		"iss": i.URL, "sub": user.Subject, "aud": client.ID,
 		"exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(), "nonce": got.nonce,
-		"email": user.Email, "email_verified": user.EmailVerified,
+		"email": user.Email, "email_verified": user.EmailVerified, "sid": got.sid,
 	}
 	if user.Name != "" {
 		claims["name"] = user.Name
@@ -794,4 +803,55 @@ func (i *Issuer) signOut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fmt.Fprint(w, "You are signed out.")
+}
+
+// BackchannelLogoutEvent is the events key of a back-channel logout token.
+const BackchannelLogoutEvent = "http://schemas.openid.net/event/backchannel-logout"
+
+// LogoutClaims are a valid back-channel logout token's claims for this
+// issuer's client: sub and sid as given (either may be empty to leave it
+// out), a fresh jti, and a two-minute life. Tests change them before
+// SignLogoutToken to make a bad one.
+func (i *Issuer) LogoutClaims(sub, sid string) map[string]any {
+	i.mu.Lock()
+	client := i.client
+	now := i.Now()
+	i.mu.Unlock()
+	claims := map[string]any{
+		"iss": i.URL, "aud": client.ID, "iat": now.Unix(), "exp": now.Add(2 * time.Minute).Unix(),
+		"jti":    random(),
+		"events": map[string]any{BackchannelLogoutEvent: map[string]any{}},
+	}
+	if sub != "" {
+		claims["sub"] = sub
+	}
+	if sid != "" {
+		claims["sid"] = sid
+	}
+	return claims
+}
+
+// SignLogoutToken signs claims as a back-channel logout token: RS256 with
+// the published key and typ logout+jwt.
+func (i *Issuer) SignLogoutToken(claims map[string]any) string {
+	return i.SignToken(claims, "logout+jwt", true)
+}
+
+// SignToken signs claims with RS256 and the given typ, with the published
+// key or, when published is false, a key the issuer never published.
+func (i *Issuer) SignToken(claims map[string]any, typ string, published bool) string {
+	key := i.key
+	if !published {
+		key = i.other
+	}
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key},
+		(&jose.SignerOptions{}).WithType(jose.ContentType(typ)).WithHeader("kid", i.kid))
+	if err != nil {
+		panic(err)
+	}
+	token, err := jwt.Signed(signer).Claims(claims).Serialize()
+	if err != nil {
+		panic(err)
+	}
+	return token
 }

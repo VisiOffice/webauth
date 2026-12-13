@@ -180,6 +180,36 @@ It needs:
 - The issuer's discovery reachable at startup. `NewHeadless` fetches it,
   as `New` does.
 
+## Sign-out everywhere: back-channel logout (`Hooks.BackchannelLogout`)
+
+When a sign-in ends at the issuer (a browser signs out of Grid or any suite
+app, or the account's password, two-step or passkeys change), Grid tells
+every app with OpenID Connect Back-Channel Logout 1.0. The protocol is in
+Grid's `docs/oidc-issuer.md`, "Sign-out: back-channel logout". Set
+`Hooks.BackchannelLogout` and webauth serves `POST /auth/backchannel-logout`:
+
+```go
+hooks.BackchannelLogout = func(ctx context.Context, sub, sid string) error {
+	_, err := store.EndSessions(ctx, cfg.Issuer, sub, sid) // MemoryStore and pgstore have it
+	return err
+}
+```
+
+- The endpoint takes the form field `logout_token`, with no cookie and no
+  CSRF token. It checks the RS256 signature against the issuer's published
+  keys, `typ` `logout+jwt`, `iss`, `aud`, `iat` and `exp`, the
+  back-channel logout event, no `nonce`, a `sub` or a `sid`, and a `jti`
+  not seen before. A bad token gets `400`. The hook ending the sessions
+  gets `200`, and a hook error gets `500`, so Grid tries again.
+- With `sid`, end the sessions whose `Identity.SID` is `sid`; without it,
+  every session of `sub`. `webauth.EndsSession` is that rule.
+- `Identity.SID` is the ID token's `sid`, so a session store must keep it
+  (pgstore's `Migrate` adds the column). A sign-in on a headless app's own
+  pages has no ID token and so no `sid`; only the no-`sid` notices reach it.
+- `NewHeadless` fetches discovery when the hook is set, for the keys.
+- Register `<origin>/auth/backchannel-logout` with Grid as the client's
+  back-channel logout address (`task oidc_client_set_backchannel_logout_uri`).
+
 ### What Grid and Cloudflare need for headless mode
 
 1. **Grid `settings.trusted_apps`**: list the app's OIDC `ClientID` in

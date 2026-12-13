@@ -59,17 +59,21 @@ type harness struct {
 	srv    *httptest.Server
 	clock  *clock
 
-	mu       sync.Mutex
-	signIns  []string // "<subject> <intent> <return>"
-	ended    []string // session IDs
-	failures []string
+	store  *webauth.MemoryStore
+
+	mu        sync.Mutex
+	signIns   []string // "<subject> <intent> <return>"
+	ended     []string // session IDs
+	failures  []string
+	logouts   []string // "<sub> <sid>" from back-channel logouts
+	logoutErr error    // what the back-channel logout hook fails with
 }
 
 type option func(*webauth.Config)
 
 func start(t *testing.T, opts ...option) *harness {
 	t.Helper()
-	h := &harness{t: t, clock: &clock{}}
+	h := &harness{t: t, clock: &clock{}, store: webauth.NewMemoryStore()}
 	var issuerHandler http.Handler = http.NotFoundHandler()
 	issuerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { issuerHandler.ServeHTTP(w, r) }))
 	t.Cleanup(issuerSrv.Close)
@@ -88,7 +92,7 @@ func start(t *testing.T, opts ...option) *harness {
 
 	cfg := webauth.Config{
 		Issuer: issuerSrv.URL, ClientID: testClientID, ClientSecret: testSecret, PublicOrigin: h.srv.URL,
-		SessionTTL: time.Hour, Now: h.clock.Now,
+		SessionTTL: time.Hour, Now: h.clock.Now, Sessions: h.store,
 		Logf: func(format string, args ...any) {
 			h.mu.Lock()
 			h.failures = append(h.failures, fmt.Sprintf(format, args...))
@@ -113,6 +117,17 @@ func start(t *testing.T, opts ...option) *harness {
 			h.ended = append(h.ended, s.ID)
 			h.mu.Unlock()
 		},
+		BackchannelLogout: func(ctx context.Context, sub, sid string) error {
+			h.mu.Lock()
+			h.logouts = append(h.logouts, sub+" "+sid)
+			err := h.logoutErr
+			h.mu.Unlock()
+			if err != nil {
+				return err
+			}
+			_, err = h.store.EndSessions(ctx, iss.URL, sub, sid)
+			return err
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +141,7 @@ func start(t *testing.T, opts ...option) *harness {
 			webauth.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "Signed_Out"})
 			return
 		}
-		webauth.WriteJSON(w, http.StatusOK, map[string]any{"id": s.ID, "issuer": s.Identity.Issuer, "subject": s.Identity.Subject, "email": s.Identity.Email})
+		webauth.WriteJSON(w, http.StatusOK, map[string]any{"id": s.ID, "issuer": s.Identity.Issuer, "subject": s.Identity.Subject, "email": s.Identity.Email, "sid": s.Identity.SID})
 	})
 	mux.HandleFunc("GET /invite/{token}", func(w http.ResponseWriter, r *http.Request) {
 		auth.BeginLogin(w, r, "/", "invite:"+r.PathValue("token"), true)

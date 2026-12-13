@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.5.0
+
+### Added
+
+- **Back-channel logout (`Hooks.BackchannelLogout`,
+  `(*Auth).HandleBackchannelLogout`, `BackchannelLogoutPath`)**: with the
+  hook set, `POST /auth/backchannel-logout` verifies the issuer's logout
+  token (OpenID Connect Back-Channel Logout 1.0) and asks the app to end the
+  sessions of that `sid`, or of that `sub` when there is no `sid`. `400` for
+  a bad or replayed token, `500` when the hook fails so the issuer retries.
+  `NewHeadless` fetches discovery when the hook is set.
+- **`Identity.SID`**: the ID token's `sid`, set on sessions from the code
+  flow (redirect sign-in and the suite quick check), and from a headless
+  sign-in reply if the account API ever includes one.
+- **`MemoryStore.EndSessions`, `pgstore.Store.EndSessions` and
+  `EndsSession`**: end the sessions a back-channel logout names.
+- **Fixture issuer**: ID tokens carry `sid` (kept per suite browser);
+  `LogoutClaims`, `SignLogoutToken` and `SignToken` make logout tokens.
+
+### Changed
+
+- `pgstore` stores `sid`. `Migrate` and `Schema` add the column and its
+  indexes to an existing table (`ADD COLUMN IF NOT EXISTS`). An app with its
+  own `SessionStore` must keep `Identity.SID` for `sid` logouts to find
+  its sessions.
+
 ## v0.4.0
 
 ### Added

@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -427,5 +428,65 @@ func TestSessionSurvivesAuthRestart(t *testing.T) {
 	}
 	if !auth2.Valid(me["id"]) {
 		t.Fatal("session not Valid on restarted Auth")
+	}
+}
+
+func TestStoreKeepsSIDAndEndsSessions(t *testing.T) {
+	pool, table := openTestPool(t)
+	ctx := context.Background()
+	// A table made before sid existed gains the column on Migrate.
+	if _, err := pool.Exec(ctx, fmt.Sprintf(`CREATE TABLE %s (id text primary key, issuer text not null,
+		subject text not null, email text not null, name text not null default '',
+		created_at timestamptz not null, expires_at timestamptz not null)`, table)); err != nil {
+		t.Fatal(err)
+	}
+	st, err := pgstore.New(pool, table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	put := func(id, iss, sub, sid string) {
+		t.Helper()
+		if err := st.Put(ctx, &webauth.Session{ID: id, Identity: webauth.Identity{Issuer: iss, Subject: sub, Email: sub + "@x.test", SID: sid},
+			Created: now, Expires: now.Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("a1", "iss", "alice", "sid-1")
+	put("a2", "iss", "alice", "sid-2")
+	put("a3", "iss", "alice", "")
+	put("b1", "iss", "bob", "sid-1") // another person under the same sid: not ended when sub is alice
+	put("o1", "other", "alice", "sid-1")
+
+	got, err := st.Get(ctx, "a1")
+	if err != nil || got == nil || got.Identity.SID != "sid-1" {
+		t.Fatalf("Get a1 = %+v, %v", got, err)
+	}
+	ids := func(ss []*webauth.Session) string {
+		var out []string
+		for _, s := range ss {
+			out = append(out, s.ID)
+		}
+		sort.Strings(out)
+		return strings.Join(out, ",")
+	}
+	ended, err := st.EndSessions(ctx, "iss", "alice", "sid-1")
+	if err != nil || ids(ended) != "a1" {
+		t.Fatalf("sid logout ended %q, %v", ids(ended), err)
+	}
+	if ended, _ := st.EndSessions(ctx, "iss", "", ""); len(ended) != 0 {
+		t.Fatalf("an empty logout ended %q", ids(ended))
+	}
+	ended, err = st.EndSessions(ctx, "iss", "alice", "")
+	if err != nil || ids(ended) != "a2,a3" {
+		t.Fatalf("sub logout ended %q, %v", ids(ended), err)
+	}
+	for _, id := range []string{"b1", "o1"} {
+		if s, _ := st.Get(ctx, id); s == nil {
+			t.Fatalf("%s was ended", id)
+		}
 	}
 }

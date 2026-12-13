@@ -873,6 +873,12 @@ func TestHeadlessAndRedirectProduceSameIdentity(t *testing.T) {
 		t.Fatalf("headless login status = %d", r4.StatusCode)
 	}
 
+	// The same account, apart from the issuer's browser session: only a
+	// code redemption carries a sid.
+	if redirID.SID == "" || headlessID.SID != "" {
+		t.Fatalf("sid: headless %q, redirect %q", headlessID.SID, redirID.SID)
+	}
+	redirID.SID = ""
 	if redirID == (webauth.Identity{}) || headlessID != redirID {
 		t.Fatalf("identity mismatch:\nheadless = %+v\nredirect = %+v", headlessID, redirID)
 	}

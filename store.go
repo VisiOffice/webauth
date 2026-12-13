@@ -101,3 +101,35 @@ func (m *MemoryStore) DeleteExpired(_ context.Context, now time.Time) error {
 	m.mu.Unlock()
 	return nil
 }
+
+// EndSessions removes the sessions a back-channel logout names and returns
+// them: with sid set, those of issuer whose SID is sid (and whose Subject
+// is sub, when sub is set); with sid empty, every session of (issuer, sub).
+// It ends nothing when both are empty. Use it as Hooks.BackchannelLogout.
+func (m *MemoryStore) EndSessions(_ context.Context, issuer, sub, sid string) ([]*Session, error) {
+	if sub == "" && sid == "" {
+		return nil, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var ended []*Session
+	for k, s := range m.sessions {
+		if EndsSession(s.Identity, issuer, sub, sid) {
+			ended = append(ended, s)
+			delete(m.sessions, k)
+		}
+	}
+	return ended, nil
+}
+
+// EndsSession reports whether a back-channel logout for (issuer, sub, sid)
+// covers a session of id, by the rule EndSessions follows.
+func EndsSession(id Identity, issuer, sub, sid string) bool {
+	if id.Issuer != issuer || (sub == "" && sid == "") {
+		return false
+	}
+	if sid != "" {
+		return id.SID == sid && (sub == "" || id.Subject == sub)
+	}
+	return id.Subject == sub
+}

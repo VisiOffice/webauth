@@ -110,6 +110,12 @@ type Identity struct {
 	Subject string
 	Email   string
 	Name    string
+	// SID is the issuer's browser session the sign-in came from: the ID
+	// token's sid. Empty when the issuer did not say (a headless sign-in on
+	// the app's own pages, or an issuer without back-channel logout). A
+	// session store must keep it, so a back-channel logout can end the
+	// sessions that came from one browser.
+	SID string
 }
 
 // Session is an app session: opaque to the browser, held here.
@@ -132,6 +138,14 @@ type Hooks struct {
 	// SessionEnded runs after a session is gone (logout, replaced). Use it
 	// to close anything opened under it. Expiry is noticed by Valid.
 	SessionEnded func(s *Session)
+	// BackchannelLogout ends the app's sessions when the issuer reports
+	// that a sign-in ended (OpenID Connect Back-Channel Logout 1.0; see
+	// HandleBackchannelLogout). With sid set, end the sessions whose
+	// Identity.SID is sid (and whose Subject is sub, when sub is set);
+	// with sid empty, end every session of sub. Both belong to
+	// Config.Issuer. An error makes the issuer try again later. Nil leaves
+	// BackchannelLogoutPath unserved.
+	BackchannelLogout func(ctx context.Context, sub, sid string) error
 }
 
 type transaction struct {
@@ -166,6 +180,9 @@ type Auth struct {
 	pending    map[string]*transaction // by state
 	validCache map[string]validEntry   // by session ID
 	validGen   uint64
+	seenJTI    map[string]time.Time // logout tokens already acted on, until they expire
+
+	logoutVerifier *oidc.IDTokenVerifier
 
 	closeOnce sync.Once
 	stopCh    chan struct{}
@@ -247,6 +264,7 @@ func newBaseAuth(cfg Config, hooks Hooks) *Auth {
 		validTTL:   validTTL,
 		pending:    make(map[string]*transaction),
 		validCache: make(map[string]validEntry),
+		seenJTI:    make(map[string]time.Time),
 		stopCh:     make(chan struct{}),
 		sweepDone:  make(chan struct{}),
 		sweepCtx:   sweepCtx,
@@ -354,6 +372,9 @@ func (a *Auth) discover(ctx context.Context) error {
 		Scopes:       []string{oidc.ScopeOpenID, "email", "profile"},
 	}
 	a.verifier = provider.VerifierContext(ctx, &oidc.Config{ClientID: cfg.ClientID, Now: cfg.Now})
+	a.logoutVerifier = provider.VerifierContext(ctx, &oidc.Config{
+		ClientID: cfg.ClientID, Now: cfg.Now, SupportedSigningAlgs: []string{oidc.RS256},
+	})
 	a.ctx = ctx
 	return nil
 }
@@ -604,6 +625,11 @@ func (a *Auth) sweepLocked(now time.Time) {
 			delete(a.validCache, k)
 		}
 	}
+	for k, until := range a.seenJTI {
+		if !now.Before(until) {
+			delete(a.seenJTI, k)
+		}
+	}
 }
 
 func (a *Auth) invalidateValid(id string) {
@@ -752,6 +778,7 @@ func (a *Auth) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		Email         string          `json:"email"`
 		EmailVerified json.RawMessage `json:"email_verified"`
 		Name          string          `json:"name"`
+		SID           string          `json:"sid"`
 	}
 	if err := idt.Claims(&claims); err != nil {
 		fail(w, r, "the ID token's claims are unreadable")
@@ -766,7 +793,7 @@ func (a *Auth) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, "the email is not verified")
 		return
 	}
-	s, err := a.startSession(w, r, Identity{Issuer: idt.Issuer, Subject: claims.Subject, Email: claims.Email, Name: claims.Name})
+	s, err := a.startSession(w, r, Identity{Issuer: idt.Issuer, Subject: claims.Subject, Email: claims.Email, Name: claims.Name, SID: claims.SID})
 	if err != nil {
 		fail(w, r, "could not save session")
 		return
@@ -973,6 +1000,9 @@ func (a *Auth) Routes(mux *http.ServeMux) {
 	mux.HandleFunc(CallbackPath, a.HandleCallback)
 	mux.HandleFunc(SessionPath, a.HandleSession)
 	mux.HandleFunc(LogoutPath, a.HandleLogout)
+	if a.hooks.BackchannelLogout != nil {
+		mux.HandleFunc(BackchannelLogoutPath, a.HandleBackchannelLogout)
+	}
 }
 
 // WriteJSON writes v with a status, uncached.

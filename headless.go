@@ -101,7 +101,8 @@ func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastRe
 
 // NewHeadless builds an Auth that serves its own sign-in, signup, two-step and
 // password pages and verifies credentials with Grid's trusted-app account API.
-// No OIDC discovery request is made unless h.SuiteSignIn is set.
+// No OIDC discovery request is made unless h.SuiteSignIn or
+// hooks.BackchannelLogout is set.
 func NewHeadless(ctx context.Context, cfg Config, h HeadlessConfig, hooks Hooks) (*Auth, error) {
 	cfg, err := validateConfig(cfg)
 	if err != nil {
@@ -141,7 +142,9 @@ func NewHeadless(ctx context.Context, cfg Config, h HeadlessConfig, hooks Hooks)
 	}
 	a := newBaseAuth(cfg, hooks)
 	a.headless = &h
-	if h.SuiteSignIn {
+	// The quick check and back-channel logout need the issuer's discovery
+	// document and keys.
+	if h.SuiteSignIn || hooks.BackchannelLogout != nil {
 		if err := a.discover(ctx); err != nil {
 			a.Close()
 			return nil, err
@@ -429,6 +432,7 @@ func (a *Auth) headlessSignIn(w http.ResponseWriter, r *http.Request, raw []byte
 		Sub   string `json:"sub"`
 		Email string `json:"email"`
 		Name  string `json:"name"`
+		SID   string `json:"sid"` // if the account API ever says
 	}
 	if json.Unmarshal(raw, &id) != nil || id.Sub == "" || id.Email == "" {
 		return false
@@ -438,6 +442,7 @@ func (a *Auth) headlessSignIn(w http.ResponseWriter, r *http.Request, raw []byte
 		Subject: id.Sub,
 		Email:   id.Email,
 		Name:    id.Name,
+		SID:     id.SID,
 	})
 	if err != nil {
 		return false
