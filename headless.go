@@ -487,11 +487,28 @@ func (a *Auth) HandleHandoff(w http.ResponseWriter, r *http.Request) {
 	}, "")
 	var reply struct {
 		URL string `json:"url"`
+		// SID is the issuer session the browser will have once it spends
+		// the ticket (Grid #165). Kept with this session, as an ID token's
+		// sid is, so signing that browser out anywhere in the suite sends a
+		// back-channel logout naming it.
+		SID string `json:"sid"`
 	}
 	finish := strings.TrimRight(a.cfg.Issuer, "/") + "/oidc/handoff/finish?"
 	if g.Status != http.StatusOK || json.Unmarshal(g.Body, &reply) != nil || !strings.HasPrefix(reply.URL, finish) {
 		http.Redirect(w, r, next, http.StatusSeeOther)
 		return
+	}
+	if reply.SID != "" && s.SID == "" {
+		if !gridToken(reply.SID) {
+			a.cfg.Logf("webauth: hand-off: the issuer's sid is not a token; not kept")
+		} else {
+			s.SID = reply.SID
+			if err := a.sessions.Put(r.Context(), s); err != nil {
+				// Signed in here either way; only a sign-out elsewhere
+				// in this browser won't reach this session.
+				a.cfg.Logf("webauth: hand-off: saving the session's sid failed: %v", err)
+			}
+		}
 	}
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	http.Redirect(w, r, reply.URL, http.StatusSeeOther)

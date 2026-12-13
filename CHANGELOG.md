@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.5.1
+
+### Changed
+
+- **Suite hand-off keeps the issuer's `sid`.** Grid's hand-off answer
+  (`POST /api/apps/auth/handoff`) now includes the `sid` the browser's issuer
+  session will have (VisiGrid-api #165). `/auth/handoff` stores it on the
+  session made by the sign-in on the app's own pages, so a sign-out of that
+  browser anywhere in the suite sends a back-channel logout that ends it.
+  Before, only no-`sid` notices (password, two-step or passkey changes)
+  reached those sessions. A `sid` that is not a UUID is logged and ignored;
+  an answer without one changes nothing.
+- **Fixture issuer:** the hand-off answer carries a UUID `sid`, and spending
+  the ticket gives the browser's suite session that `sid`. The `NoSID` fault
+  leaves it out, as an older issuer does.
+
 ## v0.5.0
 
 ### Added

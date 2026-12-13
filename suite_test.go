@@ -193,3 +193,51 @@ func TestSuiteSignOut(t *testing.T) {
 		t.Fatalf("sign-out went %v", seen)
 	}
 }
+
+// The hand-off answer's sid (Grid #165) is kept with the session, so
+// signing that browser out anywhere in the suite ends this session too.
+func TestSuiteHandoffKeepsTheIssuerSID(t *testing.T) {
+	hh := startSuite(t)
+	b := hh.browser()
+	login := b.postForm(webauth.LoginPath, url.Values{"email": {"alice@example.test"}, "password": {"alice-password"}})
+	b.follow(login.location)
+	sid := hh.issuer.SuiteSID(b.issuerCookie(fixture.SuiteCookie))
+	me := b.get("/me")
+	if sid == "" || me.status != 200 || me.fields["sid"] != sid {
+		t.Fatalf("issuer sid %q, session %d %v", sid, me.status, me.fields["sid"])
+	}
+	other := hh.browser()
+	other.postForm(webauth.LoginPath, url.Values{"email": {"alice@example.test"}, "password": {"alice-password"}})
+
+	res, err := http.PostForm(hh.srv.URL+webauth.BackchannelLogoutPath,
+		url.Values{"logout_token": {hh.issuer.LogoutToken("sub-alice-7f3a", sid, nil)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("logout: %d", res.StatusCode)
+	}
+	if me := b.get("/me"); me.status != http.StatusUnauthorized {
+		t.Fatalf("after the issuer's logout: /me = %d", me.status)
+	}
+	if me := other.get("/me"); me.status != 200 {
+		t.Fatalf("alice's other browser: /me = %d", me.status)
+	}
+}
+
+// An issuer whose hand-off answer has no sid: the sign-in still works, with
+// no sid kept.
+func TestSuiteHandoffWithoutSID(t *testing.T) {
+	hh := startSuite(t)
+	hh.issuer.SetFault(fixture.NoSID)
+	b := hh.browser()
+	login := b.postForm(webauth.LoginPath, url.Values{"email": {"alice@example.test"}, "password": {"alice-password"}})
+	_, seen := b.follow(login.location)
+	if !visited(seen, "/oidc/handoff/finish") {
+		t.Fatalf("hand-off went %v", seen)
+	}
+	if me := b.get("/me"); me.status != 200 || me.fields["sid"] != "" {
+		t.Fatalf("/me = %d, sid %v", me.status, me.fields["sid"])
+	}
+}

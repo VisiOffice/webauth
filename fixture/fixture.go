@@ -73,8 +73,8 @@ const (
 	VerifiedAsString Fault = "verified-as-string" // "email_verified":"true"
 	NoEmail          Fault = "no-email"
 	NoSubject        Fault = "no-subject"
-	// NoSID leaves sid out of the ID token, as an issuer without
-	// back-channel logout does.
+	// NoSID leaves sid out of the ID token and the hand-off answer, as an
+	// issuer without back-channel logout does.
 	NoSID           Fault = "no-sid"
 	BadSignature    Fault = "bad-signature" // signed by a key that is not published
 	UnknownKid      Fault = "unknown-kid"
@@ -159,6 +159,7 @@ type Issuer struct {
 
 type handoff struct {
 	user, challenge, returnTo string
+	sid                       string // the issuer session the ticket will make, as Grid #165 answers
 	expires                   time.Time
 }
 
@@ -255,6 +256,17 @@ func (i *Issuer) Exchanges() int {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	return i.exchanges
+}
+
+// randomUUID is a random version-4 UUID, the form Grid's sids take.
+func randomUUID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 func random() string {
@@ -459,9 +471,15 @@ func (i *Issuer) appAuth(w http.ResponseWriter, r *http.Request, route string) {
 			return
 		}
 		ticket := random()
-		i.handoffs[ticket] = handoff{user: user, challenge: body["challenge"], returnTo: body["return_to"], expires: now.Add(60 * time.Second)}
+		sid := randomUUID()
+		i.handoffs[ticket] = handoff{user: user, challenge: body["challenge"], returnTo: body["return_to"], sid: sid, expires: now.Add(60 * time.Second)}
+		noSID := i.fault == NoSID
 		i.mu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{"url": i.URL + "/oidc/handoff/finish?ticket=" + url.QueryEscape(ticket), "expires_in": 60})
+		reply := map[string]any{"url": i.URL + "/oidc/handoff/finish?ticket=" + url.QueryEscape(ticket), "expires_in": 60, "sid": sid}
+		if noSID { // an issuer from before the hand-off carried a sid
+			delete(reply, "sid")
+		}
+		writeJSON(w, http.StatusOK, reply)
 	case "reset":
 		tok := body["token"]
 		if !i.resetTokens[tok] {
@@ -751,10 +769,14 @@ func (i *Issuer) SuiteUser(cookieValue string) string {
 // SignInSuite signs a browser in on the issuer as user and returns the
 // fixture_suite cookie value to give it.
 func (i *Issuer) SignInSuite(user string) string {
+	return i.signInSuite(user, "sid-"+random())
+}
+
+func (i *Issuer) signInSuite(user, sid string) string {
 	v := random()
 	i.mu.Lock()
 	i.suite[v] = user
-	i.sids[v] = "sid-" + random()
+	i.sids[v] = sid
 	i.mu.Unlock()
 	return v
 }
@@ -867,7 +889,7 @@ func (i *Issuer) handoffFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if mark := cookie(r, HandoffCookie); mark != "" && subtle.ConstantTimeCompare([]byte(challengeOf(mark)), []byte(h.challenge)) == 1 {
-		v := i.SignInSuite(h.user)
+		v := i.signInSuite(h.user, h.sid)
 		http.SetCookie(w, &http.Cookie{Name: SuiteCookie, Value: v, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	}
 	http.SetCookie(w, &http.Cookie{Name: HandoffCookie, Value: "", Path: "/", MaxAge: -1})

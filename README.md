@@ -101,7 +101,9 @@ The issuer tells apps when a sign-in ends, using OpenID Connect Back-Channel
 Logout 1.0. To take part:
 
 1. Use a store that implements `SessionEnder` (`MemoryStore` and `pgstore`
-   do). Sessions made at `/auth/callback` keep the ID token's `sid`.
+   do). Sessions made at `/auth/callback` keep the ID token's `sid`, and a
+   headless sign-in passed on by the suite hand-off keeps the `sid` from
+   the issuer's hand-off answer.
 2. Serve `POST /auth/backchannel-logout` with `HandleBackchannelLogout`;
    `Routes` adds it. Ask the issuer to register
    `PublicOrigin + "/auth/backchannel-logout"` for your client.
