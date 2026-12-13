@@ -116,6 +116,7 @@ func startHeadless(t *testing.T, cfgOpt func(*webauth.Config), hOpt func(*webaut
 			"subject": s.Identity.Subject,
 			"email":   s.Identity.Email,
 			"name":    s.Identity.Name,
+			"sid":     s.SID,
 		})
 	})
 	appHandler = mux
