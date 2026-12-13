@@ -20,6 +20,17 @@ type SessionStore interface {
 	DeleteExpired(ctx context.Context, now time.Time) error
 }
 
+// SessionEnder is a SessionStore that can end sessions by the issuer's
+// sign-in, for back-channel logout. MemoryStore and pgstore implement it.
+type SessionEnder interface {
+	// EndSessions deletes and returns the sessions of issuer that match.
+	// With sid it deletes the sessions created from that issuer sign-in
+	// (and, when subject is also given, only that subject's); without sid
+	// it deletes every session of subject. At least one of subject and sid
+	// is non-empty.
+	EndSessions(ctx context.Context, issuer, subject, sid string) ([]*Session, error)
+}
+
 // MemoryStore is an in-memory SessionStore. Sessions do not survive a restart.
 type MemoryStore struct {
 	mu       sync.Mutex
@@ -100,4 +111,29 @@ func (m *MemoryStore) DeleteExpired(_ context.Context, now time.Time) error {
 	}
 	m.mu.Unlock()
 	return nil
+}
+
+// EndSessions deletes and returns the sessions matching issuer and sid, or
+// issuer and subject when sid is empty. See SessionEnder.
+func (m *MemoryStore) EndSessions(_ context.Context, issuer, subject, sid string) ([]*Session, error) {
+	if subject == "" && sid == "" {
+		return nil, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*Session
+	for k, s := range m.sessions {
+		if s.Identity.Issuer != issuer {
+			continue
+		}
+		if sid != "" && s.SID != sid {
+			continue
+		}
+		if subject != "" && s.Identity.Subject != subject {
+			continue
+		}
+		out = append(out, cloneSession(s))
+		delete(m.sessions, k)
+	}
+	return out, nil
 }

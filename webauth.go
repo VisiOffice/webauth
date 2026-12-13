@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -47,6 +48,10 @@ const (
 	CallbackPath = "/auth/callback"
 	SessionPath  = "/api/auth/session"
 	LogoutPath   = "/api/auth/logout"
+	// BackchannelLogoutPath is where the issuer posts logout tokens
+	// (OpenID Connect Back-Channel Logout 1.0). Register
+	// PublicOrigin + BackchannelLogoutPath with the issuer.
+	BackchannelLogoutPath = "/auth/backchannel-logout"
 )
 
 // Where the browser goes by default when a sign-in fails. The reason is
@@ -101,6 +106,14 @@ type Config struct {
 	// signed-out browser is not signed straight back in. Off by default.
 	// Headless mode uses HeadlessConfig.SuiteSignIn instead.
 	QuickCheck bool
+
+	// SuiteSignOut makes signing out of this app sign out of the whole suite
+	// in redirect mode. HandleLogout ends this app's session and then sends
+	// the browser to the issuer's sign-out page (SuiteSignOutURL), which
+	// ends the shared sign-in and notifies every other app by back-channel
+	// logout: a plain form post gets a 303 there, and a fetch gets 200
+	// {"signOut": "<url>"} to navigate to. Off by default (204).
+	SuiteSignOut bool
 }
 
 // Identity is who signed in. Apps key on (Issuer, Subject) and must not
@@ -118,8 +131,12 @@ type Session struct {
 	// value, never the value itself.
 	ID       string
 	Identity Identity
-	Created  time.Time
-	Expires  time.Time
+	// SID is the issuer's sign-in session (the ID token's sid claim), so
+	// a back-channel logout for that sign-in can end this session. Empty
+	// when the issuer sent none or the session predates v0.5.0.
+	SID     string
+	Created time.Time
+	Expires time.Time
 }
 
 // Hooks are the app's part of sign-in.
@@ -158,6 +175,11 @@ type Auth struct {
 	oauth    oauth2.Config
 	verifier *oidc.IDTokenVerifier
 	ctx      context.Context
+	// logoutKeys verifies back-channel logout tokens: the issuer's jwks_uri.
+	logoutKeys *oidc.RemoteKeySet
+
+	jtiMu sync.Mutex
+	jtis  map[string]time.Time // logout token jti -> when it may be forgotten
 
 	sessions SessionStore
 	validTTL time.Duration
@@ -247,6 +269,7 @@ func newBaseAuth(cfg Config, hooks Hooks) *Auth {
 		validTTL:   validTTL,
 		pending:    make(map[string]*transaction),
 		validCache: make(map[string]validEntry),
+		jtis:       make(map[string]time.Time),
 		stopCh:     make(chan struct{}),
 		sweepDone:  make(chan struct{}),
 		sweepCtx:   sweepCtx,
@@ -334,6 +357,7 @@ func (a *Auth) discover(ctx context.Context) error {
 	var meta struct {
 		Methods []string `json:"code_challenge_methods_supported"`
 		Auth    []string `json:"token_endpoint_auth_methods_supported"`
+		JWKS    string   `json:"jwks_uri"`
 	}
 	if err := provider.Claims(&meta); err != nil {
 		return fmt.Errorf("webauth: discovery: %w", err)
@@ -354,6 +378,9 @@ func (a *Auth) discover(ctx context.Context) error {
 		Scopes:       []string{oidc.ScopeOpenID, "email", "profile"},
 	}
 	a.verifier = provider.VerifierContext(ctx, &oidc.Config{ClientID: cfg.ClientID, Now: cfg.Now})
+	if meta.JWKS != "" {
+		a.logoutKeys = oidc.NewRemoteKeySet(ctx, meta.JWKS)
+	}
 	a.ctx = ctx
 	return nil
 }
@@ -752,6 +779,7 @@ func (a *Auth) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		Email         string          `json:"email"`
 		EmailVerified json.RawMessage `json:"email_verified"`
 		Name          string          `json:"name"`
+		SID           string          `json:"sid"`
 	}
 	if err := idt.Claims(&claims); err != nil {
 		fail(w, r, "the ID token's claims are unreadable")
@@ -766,7 +794,7 @@ func (a *Auth) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, "the email is not verified")
 		return
 	}
-	s, err := a.startSession(w, r, Identity{Issuer: idt.Issuer, Subject: claims.Subject, Email: claims.Email, Name: claims.Name})
+	s, err := a.startSession(w, r, Identity{Issuer: idt.Issuer, Subject: claims.Subject, Email: claims.Email, Name: claims.Name}, claims.SID)
 	if err != nil {
 		fail(w, r, "could not save session")
 		return
@@ -792,10 +820,10 @@ func sanitize(s string) string {
 
 // startSession issues a fresh session and drops any the browser had, so a
 // session ID chosen before sign-in never becomes a signed-in one.
-func (a *Auth) startSession(w http.ResponseWriter, r *http.Request, id Identity) (*Session, error) {
+func (a *Auth) startSession(w http.ResponseWriter, r *http.Request, id Identity, sid string) (*Session, error) {
 	token := random(32)
 	now := a.cfg.Now()
-	s := &Session{ID: sessionID(token), Identity: id, Created: now, Expires: now.Add(a.cfg.SessionTTL)}
+	s := &Session{ID: sessionID(token), Identity: id, SID: sid, Created: now, Expires: now.Add(a.cfg.SessionTTL)}
 	var old *Session
 	if c, err := r.Cookie(a.sessionCookie()); err == nil && c.Value != "" {
 		oldID := sessionID(c.Value)
@@ -944,6 +972,15 @@ func (a *Auth) HandleLogout(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusOK, map[string]string{"signOut": a.suiteSignOut()})
 		return
 	}
+	if a.headless == nil && a.cfg.SuiteSignOut {
+		next := a.suiteSignOut()
+		if ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); ct == "application/x-www-form-urlencoded" || ct == "multipart/form-data" {
+			http.Redirect(w, r, next, http.StatusSeeOther)
+			return
+		}
+		WriteJSON(w, http.StatusOK, map[string]string{"signOut": next})
+		return
+	}
 	if a.headless == nil && a.cfg.QuickCheck {
 		// The suite session is still signed in: no quick check for a while,
 		// so the next page shows signed out instead of signing straight back in.
@@ -952,10 +989,12 @@ func (a *Auth) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// Routes adds the auth routes to mux (five in redirect mode, plus the
-// headless account routes when created with NewHeadless).
+// Routes adds the auth routes to mux (six in redirect mode, including
+// back-channel logout, plus the headless account routes when created with
+// NewHeadless).
 func (a *Auth) Routes(mux *http.ServeMux) {
 	mux.HandleFunc(LoginPath, a.Login)
+	mux.HandleFunc(BackchannelLogoutPath, a.HandleBackchannelLogout)
 	if a.headless != nil {
 		mux.HandleFunc(SignupPath, a.HandleSignup)
 		mux.HandleFunc(MFAPath, a.HandleMFA)

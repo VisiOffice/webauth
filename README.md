@@ -95,6 +95,27 @@ if _, ok := auth.Current(r); !ok {
 - `POST /api/auth/logout` returns `204` and sets `<prefix>_checked` (600 s) so
   a reload stays signed out instead of signing straight back in.
 
+### Signing out of the whole suite (back-channel logout)
+
+The issuer tells apps when a sign-in ends, using OpenID Connect Back-Channel
+Logout 1.0. To take part:
+
+1. Use a store that implements `SessionEnder` (`MemoryStore` and `pgstore`
+   do). Sessions made at `/auth/callback` keep the ID token's `sid`.
+2. Serve `POST /auth/backchannel-logout` with `HandleBackchannelLogout`;
+   `Routes` adds it. Ask the issuer to register
+   `PublicOrigin + "/auth/backchannel-logout"` for your client.
+3. Set `Config.SuiteSignOut` so that signing out here signs out everywhere:
+   `POST /api/auth/logout` ends this app's session and sends the browser to
+   the issuer's `/oidc/signout`. The page's fetch gets `{"signOut": url}` to
+   navigate to; a plain form post is redirected. The issuer then posts a
+   logout token to every other app the browser signed in to, and returns
+   the browser to `PublicOrigin + "/"`.
+
+`Hooks.SessionEnded` runs for every session a notice ends, so close what
+the session had open there. A notice reaches sessions created before v0.5.0
+only when it carries no `sid` (password change, account deletion).
+
 ## Headless sign-in
 
 Use `NewHeadless` when the app should host its own sign-in, signup, two-step

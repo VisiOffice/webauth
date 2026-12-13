@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -427,5 +428,77 @@ func TestSessionSurvivesAuthRestart(t *testing.T) {
 	}
 	if !auth2.Valid(me["id"]) {
 		t.Fatal("session not Valid on restarted Auth")
+	}
+}
+
+func TestEndSessionsAndUpgradeFromTableWithoutSID(t *testing.T) {
+	pool, table := openTestPool(t)
+	ctx := context.Background()
+	// A table as v0.4.0 created it, with one live session and no sid column.
+	if _, err := pool.Exec(ctx, fmt.Sprintf(`CREATE TABLE %s (
+	id text primary key, issuer text not null, subject text not null, email text not null,
+	name text not null default '', created_at timestamptz not null, expires_at timestamptz not null)`, table)); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := pool.Exec(ctx, fmt.Sprintf(`INSERT INTO %s VALUES ('old', 'iss', 'alice', 'a@x', '', $1, $2)`, table), now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	store, err := pgstore.New(pool, table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("migrating a table without sid: %v", err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("second migrate: %v", err)
+	}
+	old, err := store.Get(ctx, "old")
+	if err != nil || old == nil || old.SID != "" {
+		t.Fatalf("pre-upgrade session after migrate: %+v %v", old, err)
+	}
+	put := func(id, issuer, subject, sid string) {
+		t.Helper()
+		if err := store.Put(ctx, &webauth.Session{ID: id, Identity: webauth.Identity{Issuer: issuer, Subject: subject, Email: subject + "@x"}, SID: sid, Created: now, Expires: now.Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("a1", "iss", "alice", "s1")
+	put("a2", "iss", "alice", "s2")
+	put("a3", "iss", "alice", "s1")
+	put("b1", "iss", "bob", "s3")
+	put("x1", "other-iss", "alice", "s1")
+	if got, _ := store.Get(ctx, "a1"); got == nil || got.SID != "s1" {
+		t.Fatalf("sid not stored: %+v", got)
+	}
+
+	ids := func(ss []*webauth.Session) string {
+		var out []string
+		for _, s := range ss {
+			out = append(out, s.ID)
+		}
+		sort.Strings(out)
+		return strings.Join(out, ",")
+	}
+	ended, err := store.EndSessions(ctx, "iss", "bob", "s1")
+	if err != nil || len(ended) != 0 {
+		t.Fatalf("sid s1 with sub bob ended %v %v", ids(ended), err)
+	}
+	ended, err = store.EndSessions(ctx, "iss", "alice", "s1")
+	if err != nil || ids(ended) != "a1,a3" || ended[0].SID != "s1" {
+		t.Fatalf("sid s1 ended %q %v", ids(ended), err)
+	}
+	ended, err = store.EndSessions(ctx, "iss", "alice", "")
+	if err != nil || ids(ended) != "a2,old" {
+		t.Fatalf("no-sid alice ended %q %v", ids(ended), err)
+	}
+	for _, id := range []string{"b1", "x1"} {
+		if s, _ := store.Get(ctx, id); s == nil {
+			t.Fatalf("%s was ended", id)
+		}
+	}
+	if ended, err := store.EndSessions(ctx, "iss", "", ""); err != nil || len(ended) != 0 {
+		t.Fatalf("empty subject and sid ended %v %v", ids(ended), err)
 	}
 }

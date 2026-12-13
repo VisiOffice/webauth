@@ -438,7 +438,7 @@ func (a *Auth) headlessSignIn(w http.ResponseWriter, r *http.Request, raw []byte
 		Subject: id.Sub,
 		Email:   id.Email,
 		Name:    id.Name,
-	})
+	}, "")
 	if err != nil {
 		return false
 	}

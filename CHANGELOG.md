@@ -1,5 +1,52 @@
 # Changelog
 
+## v0.5.0
+
+### Added
+
+- **Back-channel logout (OpenID Connect Back-Channel Logout 1.0).**
+  `(*Auth).HandleBackchannelLogout` serves `POST /auth/backchannel-logout`
+  (`BackchannelLogoutPath`, added to `Routes`). The issuer posts a form with
+  `logout_token`; the token is the credential, so no cookie or CSRF applies.
+  The token must pass all of these checks:
+  - a single RS256 signature from the issuer's discovered `jwks_uri`;
+  - header `typ` `logout+jwt` or `application/logout+jwt` (any case);
+  - `iss` is the issuer, and `aud` contains the client id;
+  - `iat` and `exp` current, with 30 s leeway, and `iat` at most 10 minutes old;
+  - the back-channel logout event is present as an object;
+  - no `nonce`, and `sub` and/or `sid` present;
+  - `jti` present and not seen before.
+
+  With `sid` it ends the sessions from that issuer sign-in, limited to `sub`
+  when the token gives both. Without `sid` it ends every session of `sub`.
+  `Hooks.SessionEnded` runs for each ended session. The answers:
+  - `200 no-store` when sessions were ended (or none matched);
+  - `400` when the token fails verification;
+  - `500` when ending the sessions fails; the `jti` is released so the issuer's retry is accepted;
+  - `501` when the store can't end sessions by sign-in;
+  - `503` when the replay cache (10,000 entries) is full.
+- **`Session.SID`**: the ID token's `sid`, kept with each session made at
+  `/auth/callback`.
+- **`SessionEnder`**, an optional store interface with
+  `EndSessions(ctx, issuer, subject, sid)`. `MemoryStore` and `pgstore`
+  implement it. `(*Auth).EndSessionsFor(ctx, subject, sid)` does the same as
+  a verified notice, for apps that learn of a sign-out another way.
+- **`Config.SuiteSignOut`** (redirect mode, off by default):
+  `POST /api/auth/logout` ends this app's session, then sends the browser to
+  the issuer's `/oidc/signout`. A fetch gets `200 {"signOut": url}`; a plain
+  form post gets `303` to it. `(*Auth).SuiteSignOutURL()` returns that address.
+- **Fixture:**
+  - ID tokens carry `sid`, with a `NoSID` fault to leave it out.
+  - `LogoutToken(sub, sid, edit)` mints logout tokens, including broken ones for tests.
+  - `SetBackchannelLogoutURI` makes `/oidc/signout` post a logout notice to the app, as Grid does.
+  - `PostLogout`, `SuiteSID` and `LastSID` are new helpers.
+
+### Changed
+
+- `pgstore` adds a `sid text not null default ''` column, plus `(issuer, sid)`
+  and `(issuer, subject)` indexes. `Migrate` upgrades a v0.4.0 table in place,
+  and older sessions get an empty `sid`.
+
 ## v0.4.0
 
 ### Added
